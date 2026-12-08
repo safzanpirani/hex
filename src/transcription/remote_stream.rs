@@ -273,7 +273,28 @@ pub(crate) fn transcribe_clip(
     language: &str,
     vocabulary: &[String],
 ) -> Result<String, String> {
-    let mut stream = RemoteStream::connect(settings, language, vocabulary, None)?;
+    let url = settings
+        .stream_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| "remote streaming URL is not configured".to_owned())?;
+    let token = settings.bearer_token();
+    let audio_ms = (samples.len() as u64 * 1_000) / 16_000;
+    let clip_timeout = Duration::from_secs(5) + Duration::from_millis(audio_ms / 2);
+    let mut stream = RemoteStream::connect_with_timeouts(
+        url,
+        token.as_deref(),
+        language,
+        if settings.send_vocabulary {
+            vocabulary
+        } else {
+            &[]
+        },
+        None,
+        CONNECT_TIMEOUT,
+        clip_timeout,
+    )?;
     for chunk in samples.chunks(CLIP_CHUNK_SAMPLES) {
         stream.feed(chunk)?;
     }
