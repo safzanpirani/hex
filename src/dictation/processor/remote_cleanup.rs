@@ -10,7 +10,6 @@ use crate::app_settings::{
     PostProcessingProvider, RemoteCleanupSettings, S1Context, S1Structure, S1Styling,
 };
 use crate::dictation::processor::ProcessingObservation;
-use crate::dictation::text_replacements::ReplacementSet;
 use crate::dictation::vocabulary::VocabularyEntry;
 
 /// Exact system prompt required by Superwhisper's S1-mini normalizer.
@@ -154,8 +153,6 @@ pub(crate) fn run(
     deadline: Duration,
     cancelled: &AtomicBool,
     vocabulary: &[VocabularyEntry],
-    global_replacements: &ReplacementSet,
-    mode_replacements: &ReplacementSet,
 ) -> (CleanupOutcome, ProcessingObservation) {
     let started = Instant::now();
     let model_name = resolved_model(provider, settings);
@@ -235,34 +232,9 @@ pub(crate) fn run(
                     },
                 );
             }
-            // Apply Hex's vocabulary and corrections AFTER the remote cleanup.
-            let after_vocab = crate::dictation::vocabulary::apply_post_cleanup(trimmed, vocabulary);
-            let after_global = global_replacements.replace(&after_vocab);
-            let final_text = mode_replacements.replace(&after_global);
-            if final_text.trim().is_empty() {
-                if filler_only {
-                    return (
-                        CleanupOutcome::Empty,
-                        ProcessingObservation {
-                            profile: profile_name.to_owned(),
-                            latency_ms,
-                            model: Some(label),
-                            fallback: None,
-                        },
-                    );
-                }
-                return (
-                    CleanupOutcome::Fallback,
-                    ProcessingObservation {
-                        profile: profile_name.to_owned(),
-                        latency_ms,
-                        model: Some(label),
-                        fallback: Some(
-                            "remote cleanup produced empty output after replacements".into(),
-                        ),
-                    },
-                );
-            }
+            // Restore canonical vocabulary casing (idempotent) without re-running
+            // global/mode replacements that already ran on `corrected_input`.
+            let final_text = crate::dictation::vocabulary::apply_post_cleanup(trimmed, vocabulary);
             tracing::info!(
                 profile = profile_name,
                 latency_ms,
@@ -549,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn s1_mini_sends_exact_payload_and_applies_vocabulary_and_corrections_after() {
+    fn s1_mini_sends_exact_payload_and_restores_vocabulary_casing_after() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let captured = Arc::new(Mutex::new(None::<(String, serde_json::Value)>));
@@ -560,7 +532,7 @@ mod tests {
             let (headers, body) = read_http(&mut sock);
             let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
             *captured_server.lock().unwrap() = Some((headers, json));
-            let reply = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Push to server PC with cloud and comfyui."}}]}"#;
+            let reply = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Push to server-pc with comfyui and next.js."}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
                 reply.len()
@@ -577,39 +549,32 @@ mod tests {
         };
         let vocab = vec![
             VocabularyEntry {
-                term: "Claude".into(),
-                sounds_like: vec!["cloud".into()],
-            },
-            VocabularyEntry {
                 term: "ComfyUI".into(),
                 sounds_like: vec![],
             },
+            VocabularyEntry {
+                term: "Next.js".into(),
+                sounds_like: vec!["next".into()],
+            },
         ];
-        let global = ReplacementSet::new(&[TextReplacement {
-            matched_phrase: "server PC".into(),
-            output: "server-pc".into(),
-        }]);
-        let mode_rep = ReplacementSet::default();
 
         let (outcome, obs) = run(
             "Global",
             PostProcessingProvider::S1Mini,
             &settings,
             "ignored for s1-mini",
-            "um push to ampere no wait server pc with cloud and comfyui",
-            "um push to ampere no wait server pc with cloud and comfyui",
+            "um push to ampere no wait server-pc with comfyui and next.js",
+            "um push to ampere no wait server-pc with comfyui and next.js",
             Duration::from_secs(5),
             &AtomicBool::new(false),
             &vocab,
-            &global,
-            &mode_rep,
         );
         server.join().unwrap();
 
         assert!(obs.fallback.is_none());
         assert_eq!(
             outcome,
-            CleanupOutcome::Text("Push to server-pc with Claude and ComfyUI.".into())
+            CleanupOutcome::Text("Push to server-pc with ComfyUI and Next.js.".into())
         );
 
         let (headers, req) = captured.lock().unwrap().take().unwrap();
@@ -627,7 +592,7 @@ mod tests {
         assert_eq!(req["messages"][1]["role"], "user");
         assert_eq!(
             req["messages"][1]["content"],
-            "[Styling: semi-formal] [Structure: prose] [Context: general]\num push to ampere no wait server pc with cloud and comfyui"
+            "[Styling: semi-formal] [Structure: prose] [Context: general]\num push to ampere no wait server-pc with comfyui and next.js"
         );
     }
 
@@ -652,8 +617,6 @@ mod tests {
             Duration::from_secs(5),
             &AtomicBool::new(false),
             &[],
-            &ReplacementSet::default(),
-            &ReplacementSet::default(),
         );
         server.join().unwrap();
         assert!(obs.fallback.is_none());
@@ -678,8 +641,6 @@ mod tests {
             Duration::from_secs(5),
             &AtomicBool::new(false),
             &[],
-            &ReplacementSet::default(),
-            &ReplacementSet::default(),
         );
         server.join().unwrap();
         assert_eq!(outcome, CleanupOutcome::Fallback);
@@ -724,8 +685,6 @@ mod tests {
                 Duration::from_secs(5),
                 &AtomicBool::new(false),
                 &[],
-                &ReplacementSet::default(),
-                &ReplacementSet::default(),
             );
             server.join().unwrap();
             assert_eq!(outcome, CleanupOutcome::Fallback, "reply: {reply}");
@@ -759,8 +718,6 @@ mod tests {
             Duration::from_secs(5),
             &AtomicBool::new(false),
             &[],
-            &ReplacementSet::default(),
-            &ReplacementSet::default(),
         );
         server.join().unwrap();
 
@@ -781,7 +738,7 @@ mod tests {
         let seen_inputs = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_server = seen_inputs.clone();
         let server = thread::spawn(move || {
-            for reply_text in ["Push to server PC.", "", ""] {
+            for reply_text in ["Push to server-pc.", "", ""] {
                 let (mut sock, _) = listener.accept().unwrap();
                 let (_, body) = read_http(&mut sock);
                 let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -867,5 +824,107 @@ mod tests {
             "expected corrected input to preserve deterministic local corrections, got: {}",
             inputs[0]
         );
+    }
+
+    #[test]
+    fn remote_cleanup_does_not_reapply_replacements_and_keeps_idempotent_vocab_casing() {
+        use crate::app_settings::{
+            DictationMode, DictationPostProcessing, DictationProcessingSettings,
+        };
+        use crate::dictation::context::ContextSnapshot;
+        use crate::dictation::processor::{Profiles, Source};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_input = Arc::new(Mutex::new(None::<String>));
+        let seen_server = seen_input.clone();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let (_, body) = read_http(&mut sock);
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            *seen_server.lock().unwrap() =
+                Some(req["messages"][1]["content"].as_str().unwrap().to_owned());
+            let reply = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Send bar and alpha beta using comfyui."}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+                reply.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let settings = DictationProcessingSettings {
+            default_mode: DictationMode {
+                name: "Global".into(),
+                // Chained + expanding replacements: applying twice would delete
+                // `bar` and turn `alpha beta` into `alpha beta beta`.
+                replacements: vec![
+                    TextReplacement {
+                        matched_phrase: "foo".into(),
+                        output: "bar".into(),
+                    },
+                    TextReplacement {
+                        matched_phrase: "bar".into(),
+                        output: String::new(),
+                    },
+                    TextReplacement {
+                        matched_phrase: "alpha".into(),
+                        output: "alpha beta".into(),
+                    },
+                ],
+                vocabulary: vec![VocabularyEntry {
+                    term: "ComfyUI".into(),
+                    sounds_like: vec!["bar".into()],
+                }],
+                post_processing: DictationPostProcessing {
+                    enabled: true,
+                    provider: PostProcessingProvider::S1Mini,
+                    remote: RemoteCleanupSettings {
+                        base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                        allow_plaintext: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            modes: Vec::new(),
+        };
+        let profiles = Profiles::from_settings(&settings);
+        let cleaned = profiles.process_cancellable(
+            "send foo and alpha using comfyui",
+            "en",
+            &ContextSnapshot::default(),
+            &AtomicBool::new(false),
+            Source::Dictation,
+        );
+        server.join().unwrap();
+
+        let sent = seen_input.lock().unwrap().take().unwrap();
+        assert!(
+            sent.contains("send bar and alpha beta using comfyui"),
+            "expected replacements to run once on input, got: {sent}"
+        );
+        assert!(!cleaned.nothing);
+        assert!(cleaned.remote_generated);
+        assert_eq!(cleaned.text, "Send bar and alpha beta using ComfyUI.");
+
+        // Vocabulary casing post-pass is strictly idempotent.
+        let vocab = vec![
+            VocabularyEntry {
+                term: "ComfyUI".into(),
+                sounds_like: vec!["bar".into()],
+            },
+            VocabularyEntry {
+                term: "Next.js".into(),
+                sounds_like: vec!["next".into()],
+            },
+        ];
+        let once = crate::dictation::vocabulary::apply_post_cleanup(
+            "Send bar with comfyui and next.js.",
+            &vocab,
+        );
+        let twice = crate::dictation::vocabulary::apply_post_cleanup(&once, &vocab);
+        assert_eq!(once, "Send bar with ComfyUI and Next.js.");
+        assert_eq!(twice, once);
     }
 }

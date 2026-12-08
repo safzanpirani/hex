@@ -749,8 +749,6 @@ impl Profiles {
                 profile.deadline,
                 cancelled,
                 &merged_vocab,
-                &self.global,
-                &profile.replacements,
             );
             return match outcome {
                 remote_cleanup::CleanupOutcome::Empty => Processed {

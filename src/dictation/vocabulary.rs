@@ -464,16 +464,12 @@ pub(crate) fn remote_stream_terms() -> Vec<String> {
         .collect()
 }
 
-/// Applies Hex's vocabulary (`sounds_like` spellings and canonical casing for
-/// mixed-case or punctuated terms) after a remote cleanup pass.
+/// Restores canonical casing for mixed-case or punctuated vocabulary terms
+/// after a remote cleanup pass (idempotent; never re-runs phrase replacements).
 pub(crate) fn apply_post_cleanup(text: &str, entries: &[VocabularyEntry]) -> String {
     if entries.is_empty() || text.is_empty() {
         return text.to_owned();
     }
-    let after_sounds_like = match corrections_for(entries) {
-        Some(corrections) => corrections.phrases.replace(text),
-        None => text.to_owned(),
-    };
     let casing_rules: Vec<TextReplacement> = entries
         .iter()
         .filter_map(|entry| {
@@ -489,9 +485,9 @@ pub(crate) fn apply_post_cleanup(text: &str, entries: &[VocabularyEntry]) -> Str
         })
         .collect();
     if casing_rules.is_empty() {
-        after_sounds_like
+        text.to_owned()
     } else {
-        ReplacementSet::new(&casing_rules).replace(&after_sounds_like)
+        ReplacementSet::new(&casing_rules).replace(text)
     }
 }
 
