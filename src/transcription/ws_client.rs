@@ -1,13 +1,22 @@
 //! Minimal, zero-dependency RFC 6455 WebSocket client (`ws://`) for remote
-//! streaming speech-to-text over local networks and Tailscale.
+//! streaming speech-to-text over Tailscale and localhost, with absolute
+//! deadlines over DNS, connect, upgrade, framing, and teardown.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use url::Host;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
+const POLL_SLICE: Duration = Duration::from_millis(25);
+const DEFAULT_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Message {
@@ -15,7 +24,20 @@ pub(crate) enum Message {
     Binary(Vec<u8>),
     Ping(Vec<u8>),
     Pong(Vec<u8>),
-    Close,
+    Close(Option<u16>),
+}
+
+/// Lock-free socket shutdown handle that interrupts blocked reads and writes
+/// immediately without contending on the writer mutex.
+#[derive(Clone)]
+pub(crate) struct WsShutdown {
+    stream: Arc<TcpStream>,
+}
+
+impl WsShutdown {
+    pub(crate) fn shutdown(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 pub(crate) struct WsWriter {
@@ -26,29 +48,36 @@ pub(crate) struct WsReader {
     stream: TcpStream,
     buffered: Vec<u8>,
     offset: usize,
+    assembled_opcode: Option<u8>,
+    assembled: Vec<u8>,
+    reassembly_deadline: Option<Instant>,
 }
 
-/// Connects to a `ws://` URL, completes the RFC 6455 handshake, and splits
-/// the socket into independent writer and reader halves.
+/// Connects to a `ws://` URL within one absolute `connect_timeout` covering DNS
+/// resolution, TCP connect, and the RFC 6455 upgrade handshake. Splits the
+/// socket into writer, reader, and lock-free shutdown handles.
 pub(crate) fn connect(
     raw_url: &str,
     allow_plaintext: bool,
     bearer_token: Option<&str>,
     connect_timeout: Duration,
     io_timeout: Duration,
-) -> Result<(WsWriter, WsReader), String> {
+    is_cancelled: impl Fn() -> bool,
+) -> Result<(WsWriter, WsReader, WsShutdown), String> {
+    let deadline = Instant::now() + connect_timeout;
     let url = crate::app_settings::validate_ws_url(raw_url, allow_plaintext)?;
     if let Some(token) = bearer_token {
         crate::app_settings::validate_bearer_token(token)?;
     }
-    let host = url
+    if is_cancelled() {
+        return Err("WebSocket connection cancelled".into());
+    }
+    let host_str = url
         .host_str()
         .ok_or_else(|| "WebSocket URL is missing a host".to_owned())?;
     let port = url.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<_> = format!("{host}:{port}")
-        .to_socket_addrs()
-        .map_err(|_| "could not resolve WebSocket host".to_owned())?
-        .collect();
+
+    let addrs = resolve_url_host(&url, port, deadline, &is_cancelled)?;
     if addrs.is_empty() {
         return Err("no address resolved for WebSocket host".into());
     }
@@ -60,25 +89,20 @@ pub(crate) fn connect(
             "plaintext ws:// is only allowed to Tailscale (100.64.0.0/10) or loopback".into(),
         );
     }
-    let addr = addrs[0];
 
-    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)
-        .map_err(|error| format!("could not connect to {host}:{port}: {error}"))?;
+    let mut stream = connect_addrs(&addrs, deadline, &is_cancelled)?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(connect_timeout));
-    let _ = stream.set_write_timeout(Some(io_timeout));
 
     let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce)
-        .map_err(|error| format!("could not generate WebSocket key: {error}"))?;
+    getrandom::fill(&mut nonce).map_err(|_| "could not generate WebSocket key".to_owned())?;
     let ws_key = base64_encode(&nonce);
     let path = match url.query() {
         Some(query) => format!("{}?{query}", url.path()),
         None => url.path().to_owned(),
     };
     let host_header = match url.port() {
-        Some(explicit) => format!("{host}:{explicit}"),
-        None => host.to_owned(),
+        Some(explicit) => format!("{host_str}:{explicit}"),
+        None => host_str.to_owned(),
     };
     let mut request = format!(
         "GET {path} HTTP/1.1\r\n\
@@ -96,55 +120,234 @@ pub(crate) fn connect(
     }
     request.push_str("\r\n");
 
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|error| format!("failed to send WebSocket handshake: {error}"))?;
-    stream
-        .flush()
-        .map_err(|error| format!("failed to flush WebSocket handshake: {error}"))?;
+    write_all_deadline(&mut stream, request.as_bytes(), deadline, &is_cancelled)
+        .map_err(|reason| format!("WebSocket handshake write failed: {reason}"))?;
 
-    let (headers, residual) = read_handshake_response(&mut stream)?;
+    let (headers, residual) = read_handshake_response(&mut stream, deadline, &is_cancelled)?;
     verify_handshake(&headers, &ws_key)?;
 
     let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
     let read_stream = stream
         .try_clone()
-        .map_err(|error| format!("failed to clone WebSocket socket: {error}"))?;
+        .map_err(|_| "failed to clone WebSocket reader socket".to_owned())?;
+    let shutdown_stream = stream
+        .try_clone()
+        .map_err(|_| "failed to clone WebSocket shutdown socket".to_owned())?;
     Ok((
         WsWriter { stream },
         WsReader {
             stream: read_stream,
             buffered: residual,
             offset: 0,
+            assembled_opcode: None,
+            assembled: Vec::new(),
+            reassembly_deadline: None,
+        },
+        WsShutdown {
+            stream: Arc::new(shutdown_stream),
         },
     ))
 }
 
+fn resolve_url_host(
+    url: &url::Url,
+    port: u16,
+    deadline: Instant,
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<Vec<SocketAddr>, String> {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => Ok(vec![SocketAddr::new(ip.into(), port)]),
+        Some(Host::Ipv6(ip)) => Ok(vec![SocketAddr::new(ip.into(), port)]),
+        Some(Host::Domain(domain)) => {
+            let owned_domain = domain.to_owned();
+            resolve_with_deadline(deadline, is_cancelled, move || {
+                (owned_domain.as_str(), port)
+                    .to_socket_addrs()
+                    .map(Iterator::collect)
+                    .map_err(|_| "could not resolve WebSocket host".to_owned())
+            })
+        }
+        None => Err("WebSocket URL is missing a host".into()),
+    }
+}
+
+fn resolve_with_deadline<F>(
+    deadline: Instant,
+    is_cancelled: &impl Fn() -> bool,
+    lookup: F,
+) -> Result<Vec<SocketAddr>, String>
+where
+    F: FnOnce() -> Result<Vec<SocketAddr>, String> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("ws-dns-lookup".into())
+        .spawn(move || {
+            let _ = tx.send(lookup());
+        })
+        .map_err(|_| "could not spawn WebSocket DNS resolver".to_owned())?;
+
+    loop {
+        if is_cancelled() {
+            return Err("WebSocket DNS resolution cancelled".into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("WebSocket DNS resolution timed out".into());
+        }
+        match rx.recv_timeout(remaining.min(POLL_SLICE)) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("WebSocket DNS resolver stopped unexpectedly".into());
+            }
+        }
+    }
+}
+
+fn connect_addrs(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<TcpStream, String> {
+    let mut last_err = "could not connect to WebSocket server".to_owned();
+    for &addr in addrs {
+        if is_cancelled() {
+            return Err("WebSocket connection cancelled".into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("WebSocket connect timed out".into());
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                last_err = "WebSocket connect timed out".into();
+            }
+            Err(_) => {
+                last_err = "could not connect to WebSocket server".into();
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn write_all_deadline(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    deadline: Instant,
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<(), String> {
+    let mut written = 0;
+    while written < bytes.len() {
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out".into());
+        }
+        let _ = stream.set_write_timeout(Some(remaining.min(POLL_SLICE)));
+        match stream.write(&bytes[written..]) {
+            Ok(0) => return Err("socket closed during write".into()),
+            Ok(n) => written += n,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err("I/O write failed".into()),
+        }
+    }
+    Ok(())
+}
+
 impl WsWriter {
+    pub(crate) fn send_text_until(
+        &mut self,
+        text: &str,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        self.write_frame_until(0x1, text.as_bytes(), deadline, stop)
+    }
+
+    pub(crate) fn send_binary_until(
+        &mut self,
+        payload: &[u8],
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        self.write_frame_until(0x2, payload, deadline, stop)
+    }
+
+    pub(crate) fn send_pong_until(
+        &mut self,
+        payload: &[u8],
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        if payload.len() > 125 {
+            return Err("WebSocket pong payload exceeds 125 bytes".into());
+        }
+        self.write_frame_until(0xA, payload, deadline, stop)
+    }
+
+    pub(crate) fn send_close_code_until(
+        &mut self,
+        code: Option<u16>,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        match code {
+            Some(c) => self.write_frame_until(0x8, &c.to_be_bytes(), deadline, stop),
+            None => self.write_frame_until(0x8, &[], deadline, stop),
+        }
+    }
+
     pub(crate) fn send_text(&mut self, text: &str) -> Result<(), String> {
-        self.write_frame(0x1, text.as_bytes())
+        let stop = AtomicBool::new(false);
+        self.send_text_until(text, Instant::now() + Duration::from_secs(2), &stop)
     }
 
     pub(crate) fn send_binary(&mut self, payload: &[u8]) -> Result<(), String> {
-        self.write_frame(0x2, payload)
+        let stop = AtomicBool::new(false);
+        self.send_binary_until(payload, Instant::now() + Duration::from_secs(2), &stop)
     }
 
     pub(crate) fn send_pong(&mut self, payload: &[u8]) -> Result<(), String> {
-        self.write_frame(0xA, payload)
+        let stop = AtomicBool::new(false);
+        self.send_pong_until(payload, Instant::now() + Duration::from_secs(2), &stop)
     }
 
     pub(crate) fn send_close(&mut self) -> Result<(), String> {
-        self.write_frame(0x8, &[])
+        let stop = AtomicBool::new(false);
+        self.send_close_code_until(
+            Some(1000),
+            Instant::now() + Duration::from_millis(200),
+            &stop,
+        )
     }
 
     pub(crate) fn shutdown(&mut self) {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 
-    fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+    fn write_frame_until(
+        &mut self,
+        opcode: u8,
+        payload: &[u8],
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
         let mut mask = [0u8; 4];
-        getrandom::fill(&mut mask)
-            .map_err(|error| format!("could not generate WebSocket mask: {error}"))?;
+        getrandom::fill(&mut mask).map_err(|_| "could not generate WebSocket mask".to_owned())?;
         let mut header = Vec::with_capacity(14);
         header.push(0x80 | (opcode & 0x0F));
         let len = payload.len();
@@ -164,10 +367,10 @@ impl WsWriter {
         for (i, &byte) in payload.iter().enumerate() {
             masked.push(byte ^ mask[i & 3]);
         }
-        self.stream
-            .write_all(&masked)
-            .map_err(|error| format!("WebSocket write failed: {error}"))?;
-        Ok(())
+        write_all_deadline(&mut self.stream, &masked, deadline, &|| {
+            stop.load(Ordering::Acquire)
+        })
+        .map_err(|reason| format!("WebSocket write failed: {reason}"))
     }
 }
 
@@ -176,101 +379,160 @@ impl WsReader {
         let _ = self.stream.set_read_timeout(Some(timeout));
     }
 
-    /// Reads the next complete WebSocket message, reassembling fragmented
-    /// text/binary frames. Returns `Ok(None)` on a read timeout so callers can
-    /// check shutdown flags without losing framing alignment.
-    pub(crate) fn read_message(&mut self) -> Result<Option<Message>, String> {
-        let mut assembled_opcode: Option<u8> = None;
-        let mut assembled = Vec::new();
+    /// Reads the next complete WebSocket message, preserving in-progress
+    /// fragmented messages across interleaved Ping/Pong control frames and
+    /// enforcing bounded deadlines on partial frames and reassembly.
+    pub(crate) fn read_message(&mut self, stop: &AtomicBool) -> Result<Option<Message>, String> {
+        self.read_message_with_timeout(stop, DEFAULT_FRAME_TIMEOUT)
+    }
+
+    pub(crate) fn read_message_with_timeout(
+        &mut self,
+        stop: &AtomicBool,
+        frame_timeout: Duration,
+    ) -> Result<Option<Message>, String> {
         loop {
-            let Some((fin, opcode, payload)) = self.read_frame()? else {
-                if assembled_opcode.is_some() {
-                    continue;
+            if stop.load(Ordering::Acquire) {
+                return Err("WebSocket reader stopped".into());
+            }
+            if let Some(deadline) = self.reassembly_deadline
+                && Instant::now() >= deadline
+            {
+                return Err("WebSocket fragmented message timed out".into());
+            }
+            let Some((fin, opcode, payload)) = self.read_frame(stop, frame_timeout)? else {
+                if let Some(deadline) = self.reassembly_deadline
+                    && Instant::now() >= deadline
+                {
+                    return Err("WebSocket fragmented message timed out".into());
                 }
                 return Ok(None);
             };
             match opcode {
-                0x8 => return Ok(Some(Message::Close)),
+                0x8 => {
+                    let code = parse_close_payload(&payload)?;
+                    return Ok(Some(Message::Close(code)));
+                }
                 0x9 => return Ok(Some(Message::Ping(payload))),
                 0xA => return Ok(Some(Message::Pong(payload))),
                 0x1 | 0x2 => {
+                    if self.assembled_opcode.is_some() {
+                        return Err(
+                            "unexpected WebSocket data frame during fragmented message".into()
+                        );
+                    }
                     if fin {
                         return decode_data_message(opcode, payload).map(Some);
                     }
-                    assembled_opcode = Some(opcode);
-                    assembled = payload;
+                    self.assembled_opcode = Some(opcode);
+                    self.assembled = payload;
+                    self.reassembly_deadline =
+                        Some(Instant::now() + REASSEMBLY_TIMEOUT.max(frame_timeout));
                 }
                 0x0 => {
-                    let Some(first) = assembled_opcode else {
+                    let Some(first) = self.assembled_opcode else {
                         return Err("unexpected WebSocket continuation frame".into());
                     };
-                    if assembled.len().saturating_add(payload.len()) > MAX_FRAME_BYTES {
+                    if self.assembled.len().saturating_add(payload.len()) > MAX_FRAME_BYTES {
                         return Err("WebSocket message exceeded maximum size".into());
                     }
-                    assembled.extend_from_slice(&payload);
+                    self.assembled.extend_from_slice(&payload);
                     if fin {
-                        let out = std::mem::take(&mut assembled);
+                        self.assembled_opcode = None;
+                        self.reassembly_deadline = None;
+                        let out = std::mem::take(&mut self.assembled);
                         return decode_data_message(first, out).map(Some);
                     }
                 }
-                other => return Err(format!("unsupported WebSocket opcode 0x{other:x}")),
+                _ => return Err("unsupported WebSocket opcode".into()),
             }
         }
     }
 
-    fn read_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>, String> {
+    fn read_frame(
+        &mut self,
+        stop: &AtomicBool,
+        frame_timeout: Duration,
+    ) -> Result<Option<(bool, u8, Vec<u8>)>, String> {
         let mut head = [0u8; 2];
-        if !self.read_exact_or_timeout(&mut head, true)? {
+        let mut frame_deadline: Option<Instant> = None;
+        if !self.read_exact_bounded(&mut head, true, &mut frame_deadline, frame_timeout, stop)? {
             return Ok(None);
         }
         let fin = (head[0] & 0x80) != 0;
+        let rsv = head[0] & 0x70;
+        if rsv != 0 {
+            return Err("WebSocket frame has non-zero reserved bits".into());
+        }
         let opcode = head[0] & 0x0F;
+        if !matches!(opcode, 0x0 | 0x1 | 0x2 | 0x8 | 0x9 | 0xA) {
+            return Err("unsupported WebSocket opcode".into());
+        }
         let masked = (head[1] & 0x80) != 0;
+        if masked {
+            return Err("WebSocket server sent masked frame".into());
+        }
         let len_code = head[1] & 0x7F;
+        let is_control = opcode >= 0x8;
+        if is_control {
+            if !fin {
+                return Err("fragmented WebSocket control frame".into());
+            }
+            if len_code > 125 {
+                return Err("oversized WebSocket control frame".into());
+            }
+        }
         let len = match len_code {
             0..=125 => usize::from(len_code),
             126 => {
                 let mut ext = [0u8; 2];
-                self.read_exact_or_timeout(&mut ext, false)?;
-                usize::from(u16::from_be_bytes(ext))
+                self.read_exact_bounded(&mut ext, false, &mut frame_deadline, frame_timeout, stop)?;
+                let value = u16::from_be_bytes(ext);
+                if value < 126 {
+                    return Err("non-canonical WebSocket 16-bit frame length".into());
+                }
+                usize::from(value)
             }
             127 => {
                 let mut ext = [0u8; 8];
-                self.read_exact_or_timeout(&mut ext, false)?;
-                usize::try_from(u64::from_be_bytes(ext))
-                    .map_err(|_| "WebSocket frame length overflow".to_owned())?
+                self.read_exact_bounded(&mut ext, false, &mut frame_deadline, frame_timeout, stop)?;
+                let value = u64::from_be_bytes(ext);
+                if (value & (1u64 << 63)) != 0 || value <= u64::from(u16::MAX) {
+                    return Err("non-canonical WebSocket 64-bit frame length".into());
+                }
+                usize::try_from(value).map_err(|_| "WebSocket frame length overflow".to_owned())?
             }
             _ => unreachable!(),
         };
         if len > MAX_FRAME_BYTES {
-            return Err(format!("WebSocket frame too large ({len} bytes)"));
+            return Err("WebSocket frame exceeded maximum size".into());
         }
-        let mask = if masked {
-            let mut key = [0u8; 4];
-            self.read_exact_or_timeout(&mut key, false)?;
-            Some(key)
-        } else {
-            None
-        };
         let mut payload = vec![0u8; len];
         if len > 0 {
-            self.read_exact_or_timeout(&mut payload, false)?;
-        }
-        if let Some(key) = mask {
-            for (i, byte) in payload.iter_mut().enumerate() {
-                *byte ^= key[i & 3];
-            }
+            self.read_exact_bounded(
+                &mut payload,
+                false,
+                &mut frame_deadline,
+                frame_timeout,
+                stop,
+            )?;
         }
         Ok(Some((fin, opcode, payload)))
     }
 
-    fn read_exact_or_timeout(
+    fn read_exact_bounded(
         &mut self,
         buf: &mut [u8],
         allow_idle_timeout: bool,
+        frame_deadline: &mut Option<Instant>,
+        frame_timeout: Duration,
+        stop: &AtomicBool,
     ) -> Result<bool, String> {
         let mut filled = 0;
         while filled < buf.len() {
+            if stop.load(Ordering::Acquire) {
+                return Err("WebSocket reader stopped".into());
+            }
             if self.offset < self.buffered.len() {
                 let avail = self.buffered.len() - self.offset;
                 let take = avail.min(buf.len() - filled);
@@ -278,15 +540,32 @@ impl WsReader {
                     .copy_from_slice(&self.buffered[self.offset..self.offset + take]);
                 self.offset += take;
                 filled += take;
+                if frame_deadline.is_none() {
+                    *frame_deadline = Some(Instant::now() + frame_timeout);
+                }
                 if self.offset == self.buffered.len() {
                     self.buffered.clear();
                     self.offset = 0;
                 }
                 continue;
             }
+            if let Some(deadline) = *frame_deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("WebSocket partial frame read timed out".into());
+                }
+                let _ = self
+                    .stream
+                    .set_read_timeout(Some(remaining.min(POLL_SLICE)));
+            }
             match self.stream.read(&mut buf[filled..]) {
                 Ok(0) => return Err("WebSocket closed by server".into()),
-                Ok(n) => filled += n,
+                Ok(n) => {
+                    filled += n;
+                    if frame_deadline.is_none() {
+                        *frame_deadline = Some(Instant::now() + frame_timeout);
+                    }
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -296,14 +575,42 @@ impl WsReader {
                     if filled == 0 && allow_idle_timeout {
                         return Ok(false);
                     }
-                    // Mid-frame: keep reading until the frame completes or EOF.
+                    let deadline =
+                        *frame_deadline.get_or_insert_with(|| Instant::now() + frame_timeout);
+                    if Instant::now() >= deadline {
+                        return Err("WebSocket partial frame read timed out".into());
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(format!("WebSocket read failed: {error}")),
+                Err(_) => return Err("WebSocket read failed".into()),
             }
         }
         Ok(true)
     }
+}
+
+fn parse_close_payload(payload: &[u8]) -> Result<Option<u16>, String> {
+    match payload.len() {
+        0 => Ok(None),
+        1 => Err("invalid WebSocket close payload length".into()),
+        _ => {
+            let code = u16::from_be_bytes([payload[0], payload[1]]);
+            if !is_valid_close_code(code) {
+                return Err("invalid WebSocket close status code".into());
+            }
+            if std::str::from_utf8(&payload[2..]).is_err() {
+                return Err("WebSocket close reason was not valid UTF-8".into());
+            }
+            Ok(Some(code))
+        }
+    }
+}
+
+fn is_valid_close_code(code: u16) -> bool {
+    matches!(
+        code,
+        1000..=1003 | 1007..=1014 | 3000..=4999
+    )
 }
 
 fn decode_data_message(opcode: u8, payload: Vec<u8>) -> Result<Message, String> {
@@ -316,26 +623,50 @@ fn decode_data_message(opcode: u8, payload: Vec<u8>) -> Result<Message, String> 
     }
 }
 
-fn read_handshake_response(stream: &mut TcpStream) -> Result<(String, Vec<u8>), String> {
+fn read_handshake_response(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    is_cancelled: &impl Fn() -> bool,
+) -> Result<(String, Vec<u8>), String> {
     let mut response = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     loop {
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|error| format!("WebSocket handshake read failed: {error}"))?;
-        if n == 0 {
-            return Err("server closed connection during WebSocket handshake".into());
+        if is_cancelled() {
+            return Err("WebSocket handshake cancelled".into());
         }
-        response.extend_from_slice(&chunk[..n]);
-        if let Some(end) = response.windows(4).position(|window| window == b"\r\n\r\n") {
-            let header_end = end + 4;
-            let headers = String::from_utf8(response[..header_end].to_vec())
-                .map_err(|_| "WebSocket handshake headers were not valid UTF-8".to_owned())?;
-            let residual = response[header_end..].to_vec();
-            return Ok((headers, residual));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("WebSocket handshake timed out".into());
         }
-        if response.len() > MAX_HANDSHAKE_BYTES {
-            return Err("WebSocket handshake response headers too large".into());
+        let _ = stream.set_read_timeout(Some(remaining.min(POLL_SLICE)));
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err("server closed connection during WebSocket handshake".into()),
+            Ok(n) => {
+                response.extend_from_slice(&chunk[..n]);
+                if let Some(end) = response.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let header_end = end + 4;
+                    let headers =
+                        String::from_utf8(response[..header_end].to_vec()).map_err(|_| {
+                            "WebSocket handshake headers were not valid UTF-8".to_owned()
+                        })?;
+                    let residual = response[header_end..].to_vec();
+                    return Ok((headers, residual));
+                }
+                if response.len() > MAX_HANDSHAKE_BYTES {
+                    return Err("WebSocket handshake response headers too large".into());
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err("WebSocket handshake read failed".into()),
         }
     }
 }
@@ -343,19 +674,57 @@ fn read_handshake_response(stream: &mut TcpStream) -> Result<(String, Vec<u8>), 
 fn verify_handshake(headers: &str, ws_key: &str) -> Result<(), String> {
     let mut lines = headers.split("\r\n");
     let status = lines.next().unwrap_or_default();
-    if !status.contains(" 101 ") {
-        return Err(format!("WebSocket upgrade rejected: {status}"));
+    let mut parts = status.split(' ');
+    let version = parts.next().unwrap_or_default();
+    let code = parts.next().unwrap_or_default();
+    if !version.starts_with("HTTP/1.") || version.len() != 8 || version.as_bytes()[7] < b'1' {
+        return Err("WebSocket upgrade rejected (invalid HTTP status line)".into());
     }
+    if code != "101" {
+        if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("WebSocket upgrade rejected (HTTP {code})"));
+        }
+        return Err("WebSocket upgrade rejected (invalid status code)".into());
+    }
+
     let expected = accept_key(ws_key);
-    let mut accept = None;
+    let mut accept: Option<&str> = None;
+    let mut accept_count = 0_usize;
+    let mut has_upgrade_ws = false;
+    let mut has_conn_upgrade = false;
     for line in lines {
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("sec-websocket-accept")
-        {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let header_name = name.trim();
+        if header_name.eq_ignore_ascii_case("sec-websocket-accept") {
+            accept_count += 1;
             accept = Some(value.trim());
+        } else if header_name.eq_ignore_ascii_case("upgrade") {
+            if value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("websocket"))
+            {
+                has_upgrade_ws = true;
+            }
+        } else if header_name.eq_ignore_ascii_case("connection")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        {
+            has_conn_upgrade = true;
         }
     }
-    if accept != Some(expected.as_str()) {
+    if !has_upgrade_ws {
+        return Err("WebSocket server response missing Upgrade: websocket header".into());
+    }
+    if !has_conn_upgrade {
+        return Err("WebSocket server response missing Connection: Upgrade header".into());
+    }
+    if accept_count != 1 || accept != Some(expected.as_str()) {
         return Err("WebSocket server returned an invalid Sec-WebSocket-Accept header".into());
     }
     Ok(())
@@ -454,7 +823,46 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+
     use super::*;
+
+    fn handshake_accept(sock: &mut TcpStream) {
+        let mut req = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut buf).unwrap();
+            assert!(n > 0);
+            req.extend_from_slice(&buf[..n]);
+        }
+        let text = String::from_utf8_lossy(&req);
+        let key = text
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap();
+        let accept = accept_key(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+    }
+
+    fn connect_mock(port: u16) -> (WsWriter, WsReader, WsShutdown) {
+        connect(
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
+            true,
+            None,
+            Duration::from_secs(1),
+            Duration::from_millis(50),
+            || false,
+        )
+        .unwrap()
+    }
 
     #[test]
     fn rfc6455_example_accept_key_matches_spec() {
@@ -465,16 +873,219 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_schemes() {
+    fn rejects_unsupported_schemes_and_plaintext_without_opt_in() {
         let err = connect(
             "https://127.0.0.1:8096",
             true,
             None,
             Duration::from_millis(100),
             Duration::from_millis(100),
+            || false,
         )
         .err()
         .unwrap();
         assert!(err.contains("unsupported WebSocket scheme"));
+
+        let err = connect(
+            "ws://127.0.0.1:8096",
+            false,
+            None,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            || false,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("allow_plaintext"));
+
+        // Non-tailscale/non-loopback IP rejected even when allow_plaintext=true
+        let err = connect(
+            "ws://8.8.8.8:8096",
+            true,
+            None,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            || false,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("Tailscale"), "got: {err}");
+    }
+
+    #[test]
+    fn handshake_verifies_exact_status_and_upgrade_and_connection_headers() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let accept = accept_key(key);
+
+        // Substring 101 in reason phrase must NOT pass!
+        let fake_status = format!(
+            "HTTP/1.1 200 OK 101 fake\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        let err = verify_handshake(&fake_status, key).unwrap_err();
+        assert!(err.contains("HTTP 200"), "got: {err}");
+        assert!(
+            !err.contains("fake"),
+            "must not leak peer status text: {err}"
+        );
+
+        // Missing Upgrade: websocket
+        let no_upgrade = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        assert!(verify_handshake(&no_upgrade, key).is_err());
+
+        // Missing Connection: Upgrade
+        let no_conn = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        assert!(verify_handshake(&no_conn, key).is_err());
+
+        // Valid multi-token headers pass
+        let ok = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c, WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        assert!(verify_handshake(&ok, key).is_ok());
+    }
+
+    #[test]
+    fn ping_between_fragments_preserves_fragmented_text_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            handshake_accept(&mut sock);
+            // Fragment 1: FIN=0, opcode=0x1, "Hel"
+            sock.write_all(&[0x01, 0x03, b'H', b'e', b'l']).unwrap();
+            // Interleaved Ping: FIN=1, opcode=0x9, "hi"
+            sock.write_all(&[0x89, 0x02, b'h', b'i']).unwrap();
+            // Fragment 2: FIN=1, opcode=0x0, "lo"
+            sock.write_all(&[0x80, 0x02, b'l', b'o']).unwrap();
+            // Close with status code 1000
+            sock.write_all(&[0x88, 0x02, 0x03, 0xE8]).unwrap();
+        });
+
+        let (_writer, mut reader, _shutdown) = connect_mock(port);
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            reader.read_message(&stop).unwrap(),
+            Some(Message::Ping(b"hi".to_vec()))
+        );
+        assert_eq!(
+            reader.read_message(&stop).unwrap(),
+            Some(Message::Text("Hello".into()))
+        );
+        assert_eq!(
+            reader.read_message(&stop).unwrap(),
+            Some(Message::Close(Some(1000)))
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_rfc6455_framing_violations() {
+        let bad_frames: &[(&str, &[u8])] = &[
+            // Masked server frame
+            ("masked", &[0x81, 0x82, 1, 2, 3, 4, 0, 0]),
+            // Non-zero RSV1 bit
+            ("rsv1", &[0xC1, 0x00]),
+            // Fragmented control frame (Ping FIN=0)
+            ("frag_ctrl", &[0x09, 0x00]),
+            // Oversized control frame (Ping len_code=126)
+            ("big_ctrl", &[0x89, 126, 0x00, 0x7E]),
+            // Non-canonical 16-bit length (value 125 encoded with 126)
+            ("noncanon_16", &[0x82, 126, 0x00, 0x7D]),
+            // Non-canonical 64-bit length (value 1000 encoded with 127)
+            ("noncanon_64", &[0x82, 127, 0, 0, 0, 0, 0, 0, 0x03, 0xE8]),
+            // Close payload of length 1
+            ("close_len_1", &[0x88, 0x01, 0x03]),
+            // Invalid close status code 1005
+            ("close_code_1005", &[0x88, 0x02, 0x03, 0xED]),
+        ];
+
+        for (label, frame) in bad_frames {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let payload = frame.to_vec();
+            let server = thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                handshake_accept(&mut sock);
+                let _ = sock.write_all(&payload);
+            });
+            let (_writer, mut reader, _shutdown) = connect_mock(port);
+            let stop = AtomicBool::new(false);
+            let err = reader.read_message(&stop).unwrap_err();
+            assert!(!err.is_empty(), "expected error for {label}");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn dns_stall_respects_absolute_deadline() {
+        let started = Instant::now();
+        let err = resolve_with_deadline(
+            Instant::now() + Duration::from_millis(120),
+            &|| false,
+            || {
+                thread::sleep(Duration::from_secs(2));
+                Ok(Vec::new())
+            },
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(err.contains("DNS"), "got: {err}");
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "DNS stall was not bounded: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn slow_trickle_handshake_and_partial_frame_respect_absolute_deadlines() {
+        // 1. Slow-trickle handshake exceeds connect_timeout even with periodic bytes.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            for _ in 0..10 {
+                if sock.write_all(b"H").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let started = Instant::now();
+        let err = connect(
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
+            true,
+            None,
+            Duration::from_millis(150),
+            Duration::from_millis(50),
+            || false,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("timed out"), "got: {err}");
+        assert!(started.elapsed() < Duration::from_millis(450));
+        let _ = server.join();
+
+        // 2. Partial frame stops mid-payload and MUST time out instead of looping forever.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            handshake_accept(&mut sock);
+            // Claim 10-byte text frame, send only 2 payload bytes and stall.
+            let _ = sock.write_all(&[0x81, 0x0A, b'h', b'i']);
+            thread::sleep(Duration::from_millis(500));
+        });
+        let (_writer, mut reader, _shutdown) = connect_mock(port);
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        let err = reader
+            .read_message_with_timeout(&stop, Duration::from_millis(150))
+            .unwrap_err();
+        assert!(err.contains("timed out"), "got: {err}");
+        assert!(started.elapsed() < Duration::from_millis(450));
+        let _ = server.join();
     }
 }

@@ -78,6 +78,7 @@ struct ServerEvent {
 /// Active remote WebSocket ASR stream implementing Hex's `StreamFeed` seam.
 pub(crate) struct RemoteStream {
     writer: Arc<Mutex<WsWriter>>,
+    shutdown: ws_client::WsShutdown,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     stop: Arc<AtomicBool>,
     finalized: bool,
@@ -157,12 +158,13 @@ impl RemoteStream {
         connect_timeout: Duration,
         finalize_timeout: Duration,
     ) -> Result<Self, String> {
-        let (mut writer, reader) = ws_client::connect(
+        let (mut writer, reader, shutdown) = ws_client::connect(
             url,
             allow_plaintext,
             bearer_token,
             connect_timeout,
             WRITE_TIMEOUT,
+            || false,
         )?;
 
         let start = build_start_message(language, vocabulary);
@@ -181,6 +183,7 @@ impl RemoteStream {
 
         Ok(Self {
             writer,
+            shutdown,
             shared,
             stop,
             finalized: false,
@@ -280,6 +283,7 @@ impl StreamFeed for RemoteStream {
 impl Drop for RemoteStream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.shutdown.shutdown();
         {
             let mut writer = self
                 .writer
@@ -374,7 +378,7 @@ fn spawn_reader(
         .spawn(move || {
             let (lock, condvar) = &*shared;
             while !stop.load(Ordering::Acquire) {
-                match reader.read_message() {
+                match reader.read_message(&stop) {
                     Ok(None) => continue,
                     Ok(Some(Message::Ping(payload))) => {
                         let _ = writer
@@ -383,7 +387,7 @@ fn spawn_reader(
                             .send_pong(&payload);
                     }
                     Ok(Some(Message::Pong(_))) | Ok(Some(Message::Binary(_))) => {}
-                    Ok(Some(Message::Close)) => {
+                    Ok(Some(Message::Close(_))) => {
                         let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
                         state.closed = true;
                         condvar.notify_all();
