@@ -301,6 +301,7 @@ fn a_throwing_or_slow_transformation_pastes_the_text_unchanged() {
         let mut processed = crate::dictation::processor::Processed {
             text: "as heard".into(),
             nothing: false,
+            remote_generated: false,
             observation: None,
             transformations: vec![id.into()],
         };

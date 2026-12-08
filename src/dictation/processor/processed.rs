@@ -14,6 +14,9 @@ pub struct Processed {
     /// quietly instead of failing on empty text. Never true for an ordinary
     /// empty output.
     pub nothing: bool,
+    /// Whether the final text was produced by a remote cleanup endpoint (blocks
+    /// unattended YOLO auto-submit without user review).
+    pub remote_generated: bool,
     pub observation: Option<ProcessingObservation>,
     pub transformations: Vec<String>,
 }
@@ -28,6 +31,7 @@ impl Processed {
         Self {
             text: text.to_string(),
             nothing: false,
+            remote_generated: false,
             observation: None,
             transformations: Vec::new(),
         }

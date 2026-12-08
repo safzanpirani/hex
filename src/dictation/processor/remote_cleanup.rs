@@ -20,14 +20,21 @@ const DEFAULT_OPENAI_CLEANUP_PROMPT: &str = "Clean up the speech-to-text transcr
 
 const DEFAULT_S1_MODEL: &str = "s1-mini";
 
+/// Hesitation-only words that may legitimately normalize to an empty string.
+const EXTRA_FILLER_TOKENS: &[&str] = &[
+    "um", "umm", "uhm", "uhmm", "uh", "uhh", "erm", "er", "ah", "ahh", "hm", "hmm", "hmmm", "mm",
+    "mmm", "mhm",
+];
+
 /// Outcome of one remote cleanup request.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum CleanupOutcome {
     /// Model returned cleaned text (non-empty).
     Text(String),
-    /// Model returned an intentionally empty reply (e.g. filler-only input).
+    /// Model returned an intentionally empty reply for locally verified filler-only input.
     Empty,
-    /// Request failed, timed out, or was cancelled; caller falls back locally.
+    /// Request failed, returned invalid/refused/truncated/unexpectedly blank output,
+    /// timed out, or was cancelled; caller falls back locally.
     Fallback,
 }
 
@@ -58,13 +65,23 @@ struct ChatResponse {
 
 #[derive(Deserialize)]
 struct ChatChoice {
+    #[serde(default)]
+    finish_reason: Option<String>,
     message: ChatChoiceMessage,
 }
 
 #[derive(Deserialize)]
 struct ChatChoiceMessage {
     #[serde(default)]
-    content: Option<String>,
+    role: Option<String>,
+    #[serde(default)]
+    content: Option<serde_json::Value>,
+    #[serde(default)]
+    refusal: Option<serde_json::Value>,
+    #[serde(default)]
+    tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    function_call: Option<serde_json::Value>,
 }
 
 /// Formats S1-mini's exact control line:
@@ -82,7 +99,7 @@ pub(crate) fn s1_control_line(
     )
 }
 
-/// Builds S1-mini's exact user message: `<control line>\n<raw transcript>`.
+/// Builds S1-mini's exact user message: `<control line>\n<transcript>`.
 pub(crate) fn s1_user_message(settings: &RemoteCleanupSettings, transcript: &str) -> String {
     format!(
         "{}\n{transcript}",
@@ -94,6 +111,35 @@ pub(crate) fn s1_user_message(settings: &RemoteCleanupSettings, transcript: &str
     )
 }
 
+/// Returns true only when local evidence confirms `text` consists exclusively
+/// of hesitation/filler tokens, punctuation, or whitespace.
+pub(crate) fn is_filler_only(text: &str) -> bool {
+    let stripped = crate::dictation::filler_words::apply(text);
+    for raw_token in stripped.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-') {
+        let token = raw_token
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        if !EXTRA_FILLER_TOKENS.contains(&token.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a recorded `ProcessingObservation` came from a successful remote
+/// cleanup (not a local fallback).
+pub(crate) fn is_remote_observation(observation: &ProcessingObservation) -> bool {
+    if observation.fallback.is_some() {
+        return false;
+    }
+    observation.model.as_deref().is_some_and(|model| {
+        model.starts_with("s1-mini/") || model.starts_with("openai-compatible/")
+    })
+}
+
 /// Runs one remote cleanup request (`Openai` or `S1Mini`), returning the
 /// outcome plus a `ProcessingObservation` in the exact same shape OpenCode
 /// uses.
@@ -103,7 +149,8 @@ pub(crate) fn run(
     provider: PostProcessingProvider,
     settings: &RemoteCleanupSettings,
     mode_prompt: &str,
-    transcript: &str,
+    corrected_input: &str,
+    raw_transcript: &str,
     deadline: Duration,
     cancelled: &AtomicBool,
     vocabulary: &[VocabularyEntry],
@@ -130,7 +177,7 @@ pub(crate) fn run(
         provider,
         settings,
         mode_prompt,
-        transcript,
+        corrected_input,
         &model_name,
         deadline,
     );
@@ -150,25 +197,72 @@ pub(crate) fn run(
                 );
             }
             let trimmed = raw_reply.trim();
-            let observation = ProcessingObservation {
-                profile: profile_name.to_owned(),
-                latency_ms,
-                model: Some(label),
-                fallback: None,
-            };
+            let filler_only = is_filler_only(raw_transcript) || is_filler_only(corrected_input);
             if trimmed.is_empty() {
-                tracing::info!(
+                if filler_only {
+                    tracing::info!(
+                        profile = profile_name,
+                        latency_ms,
+                        provider = provider.label(),
+                        "remote cleanup returned valid empty reply for filler-only input"
+                    );
+                    return (
+                        CleanupOutcome::Empty,
+                        ProcessingObservation {
+                            profile: profile_name.to_owned(),
+                            latency_ms,
+                            model: Some(label),
+                            fallback: None,
+                        },
+                    );
+                }
+                tracing::warn!(
                     profile = profile_name,
                     latency_ms,
                     provider = provider.label(),
-                    "remote cleanup returned valid empty reply"
+                    model = %model_name,
+                    "remote cleanup returned unexpected blank reply for non-filler input; falling back locally"
                 );
-                return (CleanupOutcome::Empty, observation);
+                return (
+                    CleanupOutcome::Fallback,
+                    ProcessingObservation {
+                        profile: profile_name.to_owned(),
+                        latency_ms,
+                        model: Some(label),
+                        fallback: Some(
+                            "remote cleanup returned blank reply for non-filler input".into(),
+                        ),
+                    },
+                );
             }
             // Apply Hex's vocabulary and corrections AFTER the remote cleanup.
             let after_vocab = crate::dictation::vocabulary::apply_post_cleanup(trimmed, vocabulary);
             let after_global = global_replacements.replace(&after_vocab);
             let final_text = mode_replacements.replace(&after_global);
+            if final_text.trim().is_empty() {
+                if filler_only {
+                    return (
+                        CleanupOutcome::Empty,
+                        ProcessingObservation {
+                            profile: profile_name.to_owned(),
+                            latency_ms,
+                            model: Some(label),
+                            fallback: None,
+                        },
+                    );
+                }
+                return (
+                    CleanupOutcome::Fallback,
+                    ProcessingObservation {
+                        profile: profile_name.to_owned(),
+                        latency_ms,
+                        model: Some(label),
+                        fallback: Some(
+                            "remote cleanup produced empty output after replacements".into(),
+                        ),
+                    },
+                );
+            }
             tracing::info!(
                 profile = profile_name,
                 latency_ms,
@@ -176,11 +270,15 @@ pub(crate) fn run(
                 model = %model_name,
                 "remote cleanup completed"
             );
-            if final_text.trim().is_empty() {
-                (CleanupOutcome::Empty, observation)
-            } else {
-                (CleanupOutcome::Text(final_text), observation)
-            }
+            (
+                CleanupOutcome::Text(final_text),
+                ProcessingObservation {
+                    profile: profile_name.to_owned(),
+                    latency_ms,
+                    model: Some(label),
+                    fallback: None,
+                },
+            )
         }
         Err(reason) => {
             tracing::warn!(
@@ -216,6 +314,62 @@ fn resolved_model(provider: PostProcessingProvider, settings: &RemoteCleanupSett
     match provider {
         PostProcessingProvider::S1Mini => DEFAULT_S1_MODEL.to_owned(),
         PostProcessingProvider::Openai | PostProcessingProvider::Opencode => String::new(),
+    }
+}
+
+fn validate_chat_response(bytes: &[u8]) -> Result<String, String> {
+    let parsed: ChatResponse = serde_json::from_slice(bytes)
+        .map_err(|_| "invalid remote cleanup JSON response".to_owned())?;
+    let first = parsed
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| "remote cleanup returned no choices".to_owned())?;
+    match first.finish_reason.as_deref() {
+        Some("stop") => {}
+        Some("length") => return Err("remote cleanup response was truncated (length)".into()),
+        Some("content_filter") => {
+            return Err("remote cleanup response was filtered (content_filter)".into());
+        }
+        Some("tool_calls" | "function_call") => {
+            return Err("remote cleanup returned tool call instead of text".into());
+        }
+        Some(_) => return Err("remote cleanup returned unsupported finish_reason".into()),
+        None => return Err("remote cleanup omitted finish_reason".into()),
+    }
+    if let Some(role) = first.message.role.as_deref()
+        && role != "assistant"
+    {
+        return Err("remote cleanup returned unexpected message role".into());
+    }
+    if let Some(refusal) = first.message.refusal.as_ref()
+        && !refusal.is_null()
+        && refusal.as_str() != Some("")
+    {
+        return Err("remote cleanup returned a refusal".into());
+    }
+    if first
+        .message
+        .tool_calls
+        .as_ref()
+        .is_some_and(|calls| !calls.is_empty())
+    {
+        return Err("remote cleanup returned tool_calls".into());
+    }
+    if first
+        .message
+        .function_call
+        .as_ref()
+        .is_some_and(|call| !call.is_null())
+    {
+        return Err("remote cleanup returned function_call".into());
+    }
+    match first.message.content {
+        Some(serde_json::Value::String(text)) => Ok(text),
+        Some(serde_json::Value::Null) | None => {
+            Err("remote cleanup returned missing or null content".into())
+        }
+        Some(_) => Err("remote cleanup returned non-string content".into()),
     }
 }
 
@@ -281,7 +435,7 @@ fn request_cleanup(
         ],
     };
     let body = serde_json::to_vec(&payload)
-        .map_err(|error| format!("could not encode remote cleanup request: {error}"))?;
+        .map_err(|_| "could not encode remote cleanup request".to_owned())?;
 
     let agent = crate::app_settings::remote_http_agent(&url, settings.allow_plaintext, |config| {
         config
@@ -305,15 +459,8 @@ fn request_cleanup(
         .with_config()
         .limit(4 * 1024 * 1024)
         .read_to_vec()
-        .map_err(|error| format!("could not read remote cleanup reply: {error}"))?;
-    let parsed: ChatResponse = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("invalid remote cleanup JSON: {error}"))?;
-    let first = parsed
-        .choices
-        .into_iter()
-        .next()
-        .ok_or_else(|| "remote cleanup returned no choices".to_owned())?;
-    Ok(first.message.content.unwrap_or_default())
+        .map_err(|_| "could not read remote cleanup reply".to_owned())?;
+    validate_chat_response(&bytes)
 }
 
 #[cfg(test)]
@@ -365,6 +512,21 @@ mod tests {
         (String::new(), Vec::new())
     }
 
+    fn spawn_single_reply(reply_json: &'static str) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = read_http(&mut sock);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply_json}",
+                reply_json.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+        (port, server)
+    }
+
     #[test]
     fn s1_control_line_and_user_message_match_exact_spec() {
         let settings = RemoteCleanupSettings::default();
@@ -398,7 +560,7 @@ mod tests {
             let (headers, body) = read_http(&mut sock);
             let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
             *captured_server.lock().unwrap() = Some((headers, json));
-            let reply = r#"{"choices":[{"message":{"role":"assistant","content":"Push to server PC with cloud and comfyui."}}]}"#;
+            let reply = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Push to server PC with cloud and comfyui."}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
                 reply.len()
@@ -435,6 +597,7 @@ mod tests {
             &settings,
             "ignored for s1-mini",
             "um push to ampere no wait server pc with cloud and comfyui",
+            "um push to ampere no wait server pc with cloud and comfyui",
             Duration::from_secs(5),
             &AtomicBool::new(false),
             &vocab,
@@ -469,20 +632,11 @@ mod tests {
     }
 
     #[test]
-    fn s1_mini_empty_reply_is_valid_and_not_a_fallback() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let _ = read_http(&mut sock);
-            let reply = r#"{"choices":[{"message":{"role":"assistant","content":""}}]}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
-                reply.len()
-            );
-            sock.write_all(resp.as_bytes()).unwrap();
-        });
-
+    fn s1_mini_empty_reply_allowed_for_filler_only_and_falls_back_for_real_speech() {
+        // 1. Genuine filler-only input -> CleanupOutcome::Empty
+        let (port, server) = spawn_single_reply(
+            r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":""}}]}"#,
+        );
         let settings = RemoteCleanupSettings {
             base_url: Some(format!("http://127.0.0.1:{port}/v1")),
             allow_plaintext: true,
@@ -493,7 +647,8 @@ mod tests {
             PostProcessingProvider::S1Mini,
             &settings,
             "",
-            "um uh",
+            "um, uh...",
+            "um, uh...",
             Duration::from_secs(5),
             &AtomicBool::new(false),
             &[],
@@ -501,9 +656,81 @@ mod tests {
             &ReplacementSet::default(),
         );
         server.join().unwrap();
-
         assert!(obs.fallback.is_none());
         assert_eq!(outcome, CleanupOutcome::Empty);
+
+        // 2. Unexpected blank reply on real dictation -> CleanupOutcome::Fallback
+        let (port, server) = spawn_single_reply(
+            r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"   "}}]}"#,
+        );
+        let settings = RemoteCleanupSettings {
+            base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+            allow_plaintext: true,
+            ..Default::default()
+        };
+        let (outcome, obs) = run(
+            "Global",
+            PostProcessingProvider::S1Mini,
+            &settings,
+            "",
+            "Send the quarterly report to Alice.",
+            "Send the quarterly report to Alice.",
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+            &[],
+            &ReplacementSet::default(),
+            &ReplacementSet::default(),
+        );
+        server.join().unwrap();
+        assert_eq!(outcome, CleanupOutcome::Fallback);
+        assert!(obs.fallback.is_some());
+    }
+
+    #[test]
+    fn rejects_null_content_refusals_tool_calls_truncation_and_content_filter() {
+        let bad_replies = [
+            // Missing content
+            r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant"}}]}"#,
+            // Null content
+            r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":null}}]}"#,
+            // Refusal
+            r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"","refusal":"I cannot assist with that."}}]}"#,
+            // Tool call reply
+            r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"1"}]}}]}"#,
+            // Tool call with finish_reason=stop
+            r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok","tool_calls":[{"id":"1"}]}}]}"#,
+            // Truncated
+            r#"{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"Send the..."}}]}"#,
+            // Content filter
+            r#"{"choices":[{"finish_reason":"content_filter","message":{"role":"assistant","content":"..."}}]}"#,
+            // Missing finish_reason
+            r#"{"choices":[{"message":{"role":"assistant","content":"Hello."}}]}"#,
+        ];
+
+        for reply in bad_replies {
+            let (port, server) = spawn_single_reply(reply);
+            let settings = RemoteCleanupSettings {
+                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                allow_plaintext: true,
+                ..Default::default()
+            };
+            let (outcome, obs) = run(
+                "Global",
+                PostProcessingProvider::S1Mini,
+                &settings,
+                "",
+                "um uh",
+                "um uh",
+                Duration::from_secs(5),
+                &AtomicBool::new(false),
+                &[],
+                &ReplacementSet::default(),
+                &ReplacementSet::default(),
+            );
+            server.join().unwrap();
+            assert_eq!(outcome, CleanupOutcome::Fallback, "reply: {reply}");
+            assert!(obs.fallback.is_some(), "reply: {reply}");
+        }
     }
 
     #[test]
@@ -528,6 +755,7 @@ mod tests {
             &settings,
             "",
             "hello world",
+            "hello world",
             Duration::from_secs(5),
             &AtomicBool::new(false),
             &[],
@@ -541,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn profiles_pipeline_runs_s1_mini_applies_corrections_after_and_accepts_empty_reply() {
+    fn profiles_pipeline_preserves_deterministic_formatting_marks_remote_and_falls_back_on_blank() {
         use crate::app_settings::{
             DictationMode, DictationPostProcessing, DictationProcessingSettings,
         };
@@ -550,12 +778,22 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let seen_inputs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_server = seen_inputs.clone();
         let server = thread::spawn(move || {
-            for reply_text in ["Push to server PC.", ""] {
+            for reply_text in ["Push to server PC.", "", ""] {
                 let (mut sock, _) = listener.accept().unwrap();
-                let _ = read_http(&mut sock);
+                let (_, body) = read_http(&mut sock);
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                seen_server
+                    .lock()
+                    .unwrap()
+                    .push(req["messages"][1]["content"].as_str().unwrap().to_owned());
                 let reply = serde_json::json!({
-                    "choices": [{ "message": { "role": "assistant", "content": reply_text } }]
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": reply_text }
+                    }]
                 })
                 .to_string();
                 let resp = format!(
@@ -591,21 +829,43 @@ mod tests {
         let ctx = ContextSnapshot::default();
         let cancelled = AtomicBool::new(false);
 
+        // 1. Normal dictation: replacements applied after cleanup, marked remote_generated
         let cleaned = profiles.process_cancellable(
-            "um push to ampere no wait server pc",
+            "um push to server PC",
             "en",
             &ctx,
             &cancelled,
             Source::Dictation,
         );
         assert!(!cleaned.nothing);
+        assert!(cleaned.remote_generated);
         assert_eq!(cleaned.text, "Push to server-pc.");
 
+        // 2. Genuine filler-only input -> nothing=true
         let empty =
             profiles.process_cancellable("um uh", "en", &ctx, &cancelled, Source::Dictation);
         assert!(empty.nothing);
         assert!(empty.text.is_empty());
 
+        // 3. Unexpected blank on real speech -> falls back to corrected local text, not remote_generated
+        let fallback = profiles.process_cancellable(
+            "keep this sentence",
+            "en",
+            &ctx,
+            &cancelled,
+            Source::Dictation,
+        );
+        assert!(!fallback.nothing);
+        assert!(!fallback.remote_generated);
+        assert_eq!(fallback.text, "keep this sentence");
+
         server.join().unwrap();
+        // Verify deterministic replacement (`server PC` -> `server-pc`) was already in corrected input!
+        let inputs = seen_inputs.lock().unwrap();
+        assert!(
+            inputs[0].contains("server-pc"),
+            "expected corrected input to preserve deterministic local corrections, got: {}",
+            inputs[0]
+        );
     }
 }

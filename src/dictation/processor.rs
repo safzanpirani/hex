@@ -673,6 +673,7 @@ impl Profiles {
                 Processed {
                     text: outcome.text,
                     nothing: false,
+                    remote_generated: false,
                     observation: outcome.observation.or(tagged),
                     transformations: profile.transformations.clone(),
                 },
@@ -722,6 +723,7 @@ impl Profiles {
                 Processed {
                     text,
                     nothing: false,
+                    remote_generated: false,
                     // One step is recorded: the Apple Intelligence pass when
                     // it ran, else the tagger's.
                     observation: observation.or(tagged),
@@ -742,6 +744,7 @@ impl Profiles {
                 profile.provider,
                 &profile.remote,
                 &profile.prompt,
+                &corrected,
                 transcript,
                 profile.deadline,
                 cancelled,
@@ -753,6 +756,7 @@ impl Profiles {
                 remote_cleanup::CleanupOutcome::Empty => Processed {
                     text: String::new(),
                     nothing: true,
+                    remote_generated: false,
                     observation: Some(observation),
                     transformations: Vec::new(),
                 },
@@ -760,6 +764,7 @@ impl Profiles {
                     Processed {
                         text,
                         nothing: false,
+                        remote_generated: true,
                         observation: Some(observation),
                         transformations: profile.transformations.clone(),
                     },
@@ -771,6 +776,7 @@ impl Profiles {
                     Processed {
                         text: corrected,
                         nothing: false,
+                        remote_generated: false,
                         observation: Some(observation),
                         transformations: profile.transformations.clone(),
                     },
@@ -809,6 +815,7 @@ impl Profiles {
             Processed {
                 text: text.unwrap_or(corrected),
                 nothing: false,
+                remote_generated: false,
                 observation: Some(observation),
                 transformations: profile.transformations.clone(),
             },

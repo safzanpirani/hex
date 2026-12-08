@@ -370,7 +370,12 @@ pub(crate) fn deliver_with_flags(
         signature_enabled,
     );
 
+    let remote_rewrite = input
+        .processing
+        .as_ref()
+        .is_some_and(crate::dictation::processor::remote_cleanup::is_remote_observation);
     let sends = input.allow_yolo
+        && !remote_rewrite
         && input.target.may_yolo_send()
         && yolo_sends(input.application.as_deref(), input.bundle_name.as_deref());
     let plan = InsertPlan::decide(input.target, sends, copy_only_lab, signed);
@@ -521,6 +526,80 @@ mod tests {
             crate::history::now_ms(),
         ));
         (history, dir)
+    }
+
+    #[test]
+    fn yolo_never_auto_submits_remote_cleanup_output() {
+        let mut remote_input = input(OutputTarget::Paste, "Remote cleaned text.");
+        remote_input.processing = Some(HistoryProcessing {
+            profile: "Global".into(),
+            latency_ms: 42,
+            model: Some("s1-mini/s1-mini".into()),
+            fallback: None,
+        });
+        let mut adapter = MockAdapter::default();
+        let outcome = deliver_with_flags(
+            remote_input,
+            None,
+            &mut adapter,
+            None,
+            "",
+            false,
+            false,
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            DeliveryOutcome::Delivered {
+                text: "Remote cleaned text.".into(),
+                sent: false,
+                copied: false,
+                signed: false,
+                recorded: None,
+            }
+        );
+        assert_eq!(
+            adapter.calls,
+            vec![(
+                "Remote cleaned text.".into(),
+                InsertPlan::Paste {
+                    send: false,
+                    standalone: false,
+                }
+            )]
+        );
+
+        // Local fallback (fallback=Some) may still use YOLO as usual.
+        let mut fallback_input = input(OutputTarget::Paste, "Local corrected text.");
+        fallback_input.processing = Some(HistoryProcessing {
+            profile: "Global".into(),
+            latency_ms: 42,
+            model: Some("s1-mini/s1-mini".into()),
+            fallback: Some("timed out".into()),
+        });
+        let mut adapter = MockAdapter::default();
+        let outcome = deliver_with_flags(
+            fallback_input,
+            None,
+            &mut adapter,
+            None,
+            "",
+            false,
+            false,
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            DeliveryOutcome::Delivered {
+                text: "Local corrected text.".into(),
+                sent: true,
+                copied: false,
+                signed: false,
+                recorded: None,
+            }
+        );
     }
 
     #[test]

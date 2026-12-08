@@ -293,6 +293,11 @@ impl Source {
             Self::Fallback(_) => "fallback",
         }
     }
+
+    /// Whether this transcript came from a remote STT endpoint rather than a local model.
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::RemoteStream)
+    }
 }
 
 /// The token of the job or stream the worker is running, so dropping the
@@ -1386,7 +1391,13 @@ impl Worker {
         use crate::transcription::remote_stream as rs;
         if let Some(out) = rs::run_worker_stream(id, partials, commands, &self.stalled, next) {
             if let rs::RemoteWorkerOutcome::Fallback(fb) = out {
-                self.offline(fb.clip, fb.offline, Source::Fallback(fb.reason), fb.started, fb.job);
+                self.offline(
+                    fb.clip,
+                    fb.offline,
+                    Source::Fallback(fb.reason),
+                    fb.started,
+                    fb.job,
+                );
             }
             return;
         }

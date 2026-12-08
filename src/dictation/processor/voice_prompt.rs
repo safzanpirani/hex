@@ -32,6 +32,7 @@ pub(super) fn voice_prompt_processed(
         return Processed {
             text: String::new(),
             nothing: true,
+            remote_generated: false,
             observation: None,
             transformations: Vec::new(),
         };
@@ -92,6 +93,7 @@ pub(super) fn voice_prompt_answer(
     Processed {
         text: generated.unwrap_or_else(|| voice_prompt_fallback(instruction, corrected)),
         nothing: false,
+        remote_generated: false,
         observation,
         transformations: transformations.to_vec(),
     }

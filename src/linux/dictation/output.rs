@@ -175,7 +175,7 @@ impl DictationOutput {
             inference_ms,
             total_started: started,
             recording,
-            allow_yolo: by_shortcut,
+            allow_yolo: by_shortcut && !processed.remote_generated,
         };
         let mut adapter = LinuxOutputAdapter {
             typing,

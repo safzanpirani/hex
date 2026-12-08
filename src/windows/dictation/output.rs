@@ -85,6 +85,7 @@ pub(super) fn process_dictation_job(
     let target = OutputTarget::from_flavour(job.flavour, job.print.is_some());
     let inference_started = Instant::now();
     let mut transcription_model = None;
+    let mut remote_stt = false;
     let transcription = job.transcript.wait().map(|transcribed| {
         tracing::info!(
             source = transcribed.source.label(),
@@ -93,6 +94,7 @@ pub(super) fn process_dictation_job(
             "transcribed Windows dictation"
         );
         transcription_model = transcribed.model;
+        remote_stt = transcribed.source.is_remote();
         transcribed.text
     });
     let inference_ms = inference_started.elapsed().as_millis() as u64;
@@ -141,7 +143,7 @@ pub(super) fn process_dictation_job(
             inference_ms,
             total_started: started,
             recording: job.recording.take(),
-            allow_yolo: job.by_shortcut,
+            allow_yolo: job.by_shortcut && !remote_stt && !processed.remote_generated,
         };
         let mut adapter = WindowsOutputAdapter {
             paster,

@@ -328,7 +328,7 @@ pub(crate) fn run(
                     job.recording.take(),
                     job.typing.take(),
                     context,
-                    job.by_shortcut,
+                    job.by_shortcut && !transcribed.source.is_remote(),
                 )
             })()
             .map_err(|error| format!("{error:#}"));

@@ -761,7 +761,7 @@ fn run_processor_worker(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .recv();
-        let Ok(job) = job else { break };
+        let Ok(mut job) = job else { break };
         let mut processed =
             process_job_text(&job, crate::dictation::config::dictation_profiles, || {
                 let _ = events.send(WorkerEvent::Stage {
@@ -783,6 +783,9 @@ fn run_processor_worker(
                 %error,
                 "dictation processing fell back to the previous pipeline output"
             );
+        }
+        if processed.remote_generated {
+            job.timings.send_gate = None;
         }
         if output
             .send(OutputJob::Completed {
@@ -869,6 +872,9 @@ fn run_inference_worker(
                 audio_ms,
                 "transcribed dictation"
             );
+            if transcribed.source.is_remote() {
+                job.send_gate = None;
+            }
             job.context.transcription_model = transcribed.model;
             let raw = transcribed.text;
             // Labs › Stop phrase: the words that finished this capture never
