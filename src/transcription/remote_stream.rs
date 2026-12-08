@@ -145,10 +145,6 @@ enum Outbound {
         utterance_id: String,
         deadline: Instant,
     },
-    Cancel {
-        utterance_id: String,
-        deadline: Instant,
-    },
     CloseAck {
         code: Option<u16>,
         deadline: Instant,
@@ -164,8 +160,6 @@ pub(crate) struct RemoteStream {
     stop: Arc<AtomicBool>,
     cancel: CancelToken,
     utterance_id: String,
-    finalized: bool,
-    aborted: bool,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
     finalize_timeout: Duration,
@@ -272,8 +266,6 @@ impl RemoteStream {
             stop,
             cancel,
             utterance_id: String::new(),
-            finalized: false,
-            aborted: false,
             reader: Some(reader_handle),
             writer: Some(writer_handle),
             finalize_timeout,
@@ -325,7 +317,6 @@ impl RemoteStream {
     }
 
     fn abort_socket(&mut self, reason: &str) {
-        self.aborted = true;
         self.stop.store(true, Ordering::Release);
         {
             let (lock, condvar) = &*self.shared;
@@ -430,7 +421,6 @@ impl StreamFeed for RemoteStream {
     }
 
     fn finalize(&mut self) -> Result<String, String> {
-        self.finalized = true;
         self.check_alive()?;
 
         // ONE release budget covering remaining queued PCM drain, `end` write,
@@ -519,35 +509,28 @@ impl StreamFeed for RemoteStream {
 
 impl Drop for RemoteStream {
     fn drop(&mut self) {
-        let should_send_cancel = !self.finalized
-            && !self.aborted
-            && !self.cancel.is_cancelled()
-            && !self.utterance_id.is_empty();
-        if should_send_cancel && let Some(tx) = &self.outbound {
-            let deadline = Instant::now() + TEARDOWN_TIMEOUT;
-            let _ = tx.try_send(Outbound::Cancel {
-                utterance_id: self.utterance_id.clone(),
-                deadline,
-            });
-            let _ = tx.try_send(Outbound::CloseAck {
-                code: Some(1000),
-                deadline,
-            });
-        }
-        // Drop sender so writer exits once drained (or immediately if aborted).
+        // Signal stop and shut the socket down BEFORE joining so a full
+        // outbound queue or idle reader can never wedge the engine thread.
+        self.stop.store(true, Ordering::Release);
         self.outbound.take();
-        if !should_send_cancel {
-            self.stop.store(true, Ordering::Release);
-            self.shutdown.shutdown();
+        self.shutdown.shutdown();
+        self.shared.1.notify_all();
+        let deadline = Instant::now() + TEARDOWN_TIMEOUT;
+        if let Some(handle) = self.reader.take() {
+            join_bounded(handle, deadline);
         }
         if let Some(handle) = self.writer.take() {
-            let _ = handle.join();
+            join_bounded(handle, deadline);
         }
-        self.stop.store(true, Ordering::Release);
-        self.shutdown.shutdown();
-        if let Some(handle) = self.reader.take() {
-            let _ = handle.join();
-        }
+    }
+}
+
+fn join_bounded(handle: JoinHandle<()>, deadline: Instant) {
+    while !handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
     }
 }
 
@@ -656,7 +639,15 @@ fn spawn_writer(
         .name("remote-asr-writer".into())
         .spawn(move || {
             let (lock, condvar) = &*shared;
-            while let Ok(msg) = rx.recv() {
+            loop {
+                if stop.load(Ordering::Acquire) || cancel.is_cancelled() {
+                    break;
+                }
+                let msg = match rx.recv_timeout(READER_POLL) {
+                    Ok(msg) => msg,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 if stop.load(Ordering::Acquire) || cancel.is_cancelled() {
                     break;
                 }
@@ -691,18 +682,6 @@ fn spawn_writer(
                         .to_string();
                         writer.send_text_until(&frame, deadline, &stop)
                     }
-                    Outbound::Cancel {
-                        utterance_id,
-                        deadline,
-                    } => {
-                        let frame = serde_json::json!({
-                            "type": "cancel",
-                            "utterance_id": utterance_id,
-                        })
-                        .to_string();
-                        let _ = writer.send_text_until(&frame, deadline, &stop);
-                        Ok(())
-                    }
                     Outbound::CloseAck { code, deadline } => {
                         let _ = writer.send_close_code_until(code, deadline, &stop);
                         break;
@@ -720,6 +699,15 @@ fn spawn_writer(
                     }
                     break;
                 }
+            }
+            if cancel.is_cancelled() {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state
+                    .error
+                    .get_or_insert_with(|| "remote streaming ASR cancelled".into());
+                state.closed = true;
+                condvar.notify_all();
+                stop.store(true, Ordering::Release);
             }
             writer.shutdown();
         })
@@ -748,6 +736,7 @@ fn spawn_reader(
                         .get_or_insert_with(|| "remote streaming ASR cancelled".into());
                     state.closed = true;
                     condvar.notify_all();
+                    stop.store(true, Ordering::Release);
                     shutdown.shutdown();
                     break;
                 }
@@ -775,7 +764,11 @@ fn spawn_reader(
                     }
                     Err(error) => {
                         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if !stop.load(Ordering::Acquire) && state.final_text.is_none() {
+                        if cancel.is_cancelled() {
+                            state
+                                .error
+                                .get_or_insert_with(|| "remote streaming ASR cancelled".into());
+                        } else if !stop.load(Ordering::Acquire) && state.final_text.is_none() {
                             state.error.get_or_insert(error);
                         }
                         state.closed = true;
@@ -1539,6 +1532,182 @@ mod tests {
         );
 
         hold_open.store(false, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_with_full_outbound_queue_does_not_wedge_following_capture() {
+        use std::collections::VecDeque;
+
+        use crate::transcription::engine::streaming::{FeedStats, drive_stream};
+        use crate::transcription::engine::{Command, StreamEnd};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold_conn1 = Arc::new(AtomicBool::new(true));
+        let drain_conn1 = Arc::new(AtomicBool::new(false));
+        let hold_for_server = hold_conn1.clone();
+        let drain_for_server = drain_conn1.clone();
+
+        let server = thread::spawn(move || {
+            // Connection 1: accepts `start`, sends `ready`, pauses reading so the
+            // client's TCP send buffer and bounded outbound queue fill up, then
+            // drains any buffered bytes while staying open and idle (no Close).
+            let (mut sock1, _) = listener.accept().unwrap();
+            let conn1_thread = thread::spawn(move || {
+                let _ = handshake_server(&mut sock1);
+                let _ = read_client_frame(&mut sock1); // start
+                send_server_text(&mut sock1, &ready_v2("utt-cancel-full", false));
+                let _ = sock1.set_read_timeout(Some(Duration::from_millis(20)));
+                let mut buf = [0u8; 4096];
+                while hold_for_server.load(Ordering::Acquire) {
+                    if drain_for_server.load(Ordering::Acquire) {
+                        let _ = sock1.read(&mut buf);
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+
+            // Connection 2: normal capture that must still succeed after capture 1 cancels.
+            let (mut sock2, _) = listener.accept().unwrap();
+            let _ = handshake_server(&mut sock2);
+            let _ = read_client_frame(&mut sock2); // start
+            send_server_text(&mut sock2, &ready_v2("utt-after-cancel", false));
+            let (op, audio) = read_client_frame(&mut sock2).unwrap();
+            assert_eq!(op, 0x2);
+            assert_eq!(audio.len(), 320);
+            let (op, end_bytes) = read_client_frame(&mut sock2).unwrap();
+            assert_eq!(op, 0x1);
+            let end_json: serde_json::Value = serde_json::from_slice(&end_bytes).unwrap();
+            assert_eq!(end_json["type"], "end");
+            assert_eq!(end_json["utterance_id"], "utt-after-cancel");
+            send_server_text(
+                &mut sock2,
+                r#"{"type":"final","utterance_id":"utt-after-cancel","text":"Second capture works."}"#,
+            );
+
+            conn1_thread.join().unwrap();
+        });
+
+        let url = format!("ws://127.0.0.1:{port}/v1/stream");
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
+        let (done_tx, done_rx) = mpsc::channel::<(Duration, Result<String, String>)>();
+        let drain_for_worker = drain_conn1.clone();
+
+        // Simulate the single engine worker thread handling capture 1 (cancelled
+        // with a full outbound queue) followed by capture 2.
+        let worker = thread::spawn(move || {
+            let mut first = RemoteStream::connect_with_timeouts(
+                &url,
+                true,
+                None,
+                "en",
+                &[],
+                None,
+                CancelToken::new(),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+
+            // Saturate the kernel TCP send buffer with 7 KiB PCM chunks
+            // (17 * 7 KiB = 119 KiB < MAX_QUEUED_AUDIO_BYTES) so the writer
+            // blocks in write() and the 16-slot outbound queue fills completely
+            // without tripping feed()'s backpressure abort.
+            let chunk = vec![0.1_f32; 3_500];
+            let chunk_bytes = chunk.len() * 2;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut stuck_checks = 0_u8;
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out filling TCP send buffer for test"
+                );
+                let queued = first.queued_audio_bytes.load(Ordering::Acquire);
+                if queued < (MAX_QUEUED_CHUNKS / 2) * chunk_bytes {
+                    first.feed(&chunk).unwrap();
+                    stuck_checks = 0;
+                    continue;
+                }
+                let before = queued;
+                thread::sleep(Duration::from_millis(2));
+                let after = first.queued_audio_bytes.load(Ordering::Acquire);
+                if after >= before {
+                    stuck_checks += 1;
+                    if stuck_checks >= 10 {
+                        break;
+                    }
+                } else {
+                    stuck_checks = 0;
+                }
+            }
+            // Top off every remaining slot so the outbound sync_channel is full.
+            while first
+                .outbound
+                .as_ref()
+                .unwrap()
+                .try_send(Outbound::Audio(vec![0u8; chunk_bytes]))
+                .is_ok()
+            {
+                first
+                    .queued_audio_bytes
+                    .fetch_add(chunk_bytes, Ordering::AcqRel);
+            }
+            assert!(
+                matches!(
+                    first
+                        .outbound
+                        .as_ref()
+                        .unwrap()
+                        .try_send(Outbound::Pong(Vec::new())),
+                    Err(TrySendError::Full(_))
+                ),
+                "outbound queue must be full right before cancel"
+            );
+
+            let stalled = AtomicBool::new(false);
+            let mut deferred = VecDeque::new();
+            let mut stats = FeedStats::default();
+            let cancel_started = Instant::now();
+            let ended = drive_stream(1, &mut first, &cmd_rx, &stalled, None, &mut deferred, &mut stats);
+            assert!(matches!(ended, StreamEnd::Cancelled));
+            // Let server drain conn1 once Drop starts (exercises both stalled
+            // write and idle-reader rx.recv() teardown paths).
+            drain_for_worker.store(true, Ordering::Release);
+            drop(first);
+            let cancel_elapsed = cancel_started.elapsed();
+
+            let mut second = RemoteStream::connect_with_timeouts(
+                &url,
+                true,
+                None,
+                "en",
+                &[],
+                None,
+                CancelToken::new(),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            second.feed(&vec![0.2_f32; 160]).unwrap();
+            let second_result = second.finalize();
+            drop(second);
+            let _ = done_tx.send((cancel_elapsed, second_result));
+        });
+
+        cmd_tx.send(Command::Cancel { stream: 1 }).unwrap();
+        let (cancel_elapsed, second_result) = done_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("engine worker wedged after cancel with full outbound queue");
+        assert!(
+            cancel_elapsed < Duration::from_millis(500),
+            "cancel teardown blocked too long: {cancel_elapsed:?}"
+        );
+        assert_eq!(second_result.unwrap(), "Second capture works.");
+
+        hold_conn1.store(false, Ordering::Release);
+        worker.join().unwrap();
         server.join().unwrap();
     }
 }
