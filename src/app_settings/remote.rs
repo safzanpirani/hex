@@ -455,6 +455,18 @@ impl ureq::unversioned::resolver::Resolver for RemoteHttpResolver {
         config: &ureq::config::Config,
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        // ureq resolves the HTTP CONNECT proxy URI through the agent's resolver;
+        // enforce the endpoint plaintext policy against target endpoints only.
+        let is_connect_proxy = config.proxy().is_some_and(|proxy| {
+            matches!(
+                proxy.protocol(),
+                ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
+            ) && proxy.uri() == uri
+        });
+        if is_connect_proxy {
+            return ureq::unversioned::resolver::DefaultResolver::default()
+                .resolve(uri, config, timeout);
+        }
         let is_http = uri
             .scheme_str()
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http"));
@@ -481,8 +493,8 @@ impl ureq::unversioned::resolver::Resolver for RemoteHttpResolver {
 }
 
 /// Builds a `ureq::Agent` for remote HTTP endpoints through `crate::net`,
-/// enforcing the plaintext Tailscale/loopback resolver policy on every connect
-/// and redirect.
+/// enforcing the plaintext Tailscale/loopback resolver policy on every target
+/// connect and redirect without blocking HTTP CONNECT proxies.
 pub(crate) fn remote_http_agent(
     url: &str,
     allow_plaintext: bool,
@@ -494,7 +506,7 @@ pub(crate) fn remote_http_agent(
     crate::net::agent_with_resolver(
         if is_https { Some(url) } else { None },
         RemoteHttpResolver { allow_plaintext },
-        configure,
+        move |config| configure(config).https_only(is_https || !allow_plaintext),
     )
 }
 
@@ -665,5 +677,93 @@ mod tests {
         assert!(!is_plaintext_allowed_ip(IpAddr::V4(Ipv4Addr::new(
             8, 8, 8, 8
         ))));
+    }
+
+    #[test]
+    fn resolver_allows_http_connect_proxy_while_enforcing_target_plaintext_policy() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+        use ureq::unversioned::resolver::Resolver as _;
+
+        let proxy = ureq::Proxy::new("http://192.168.1.10:8080").unwrap();
+        let config = ureq::Agent::config_builder().proxy(Some(proxy)).build();
+        let proxy_uri = config.proxy().unwrap().uri();
+        let timeout = ureq::unversioned::transport::NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::NotHappening,
+            reason: ureq::Timeout::Resolve,
+        };
+
+        // 1. Direct resolver check: HTTP CONNECT proxy URI bypasses endpoint
+        //    plaintext policy (even with allow_plaintext=false and RFC1918 IP),
+        //    while target http:// endpoints remain governed by the policy.
+        let strict = RemoteHttpResolver {
+            allow_plaintext: false,
+        };
+        let proxy_addrs = strict.resolve(proxy_uri, &config, timeout).unwrap();
+        assert!(
+            proxy_addrs
+                .iter()
+                .any(|addr| addr.ip() == IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)))
+        );
+        let loopback_target: ureq::http::Uri = "http://127.0.0.1:8094/v1".parse().unwrap();
+        assert!(strict.resolve(&loopback_target, &config, timeout).is_err());
+
+        let plaintext = RemoteHttpResolver {
+            allow_plaintext: true,
+        };
+        let proxy_addrs = plaintext.resolve(proxy_uri, &config, timeout).unwrap();
+        assert!(!proxy_addrs.is_empty());
+        let lan_target: ureq::http::Uri = "http://192.168.1.10:8094/v1".parse().unwrap();
+        assert!(plaintext.resolve(&lan_target, &config, timeout).is_err());
+        let tailscale_target: ureq::http::Uri = "http://100.64.204.3:8094/v1".parse().unwrap();
+        assert!(
+            plaintext
+                .resolve(&tailscale_target, &config, timeout)
+                .is_ok()
+        );
+
+        // 2. End-to-end ureq Agent check: HTTPS target through an http:// CONNECT
+        //    proxy reaches the proxy with CONNECT instead of failing plaintext policy.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+            req
+        });
+        let agent_config = ureq::Agent::config_builder()
+            .proxy(Some(
+                ureq::Proxy::new(&format!("http://127.0.0.1:{port}")).unwrap(),
+            ))
+            .https_only(true)
+            .build();
+        let agent = ureq::Agent::with_parts(
+            agent_config,
+            ureq::unversioned::transport::DefaultConnector::new(),
+            RemoteHttpResolver {
+                allow_plaintext: false,
+            },
+        );
+        let err = agent.get("https://api.example.com/v1").call().unwrap_err();
+        assert!(
+            matches!(err, ureq::Error::ConnectProxyFailed(_)),
+            "expected proxy CONNECT to run instead of resolver rejection, got: {err:?}"
+        );
+        let received = server.join().unwrap();
+        assert!(
+            received.starts_with("CONNECT api.example.com:443 HTTP/1.1"),
+            "unexpected proxy request: {received:?}"
+        );
+
+        // Plaintext target endpoint is still blocked even when a proxy is configured.
+        let http_err = agent.get("http://api.example.com/v1").call().unwrap_err();
+        assert!(
+            matches!(http_err, ureq::Error::RequireHttpsOnly(_)),
+            "expected plaintext target rejection, got: {http_err:?}"
+        );
     }
 }
