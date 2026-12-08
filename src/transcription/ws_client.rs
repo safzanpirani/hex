@@ -311,30 +311,6 @@ impl WsWriter {
         }
     }
 
-    pub(crate) fn send_text(&mut self, text: &str) -> Result<(), String> {
-        let stop = AtomicBool::new(false);
-        self.send_text_until(text, Instant::now() + Duration::from_secs(2), &stop)
-    }
-
-    pub(crate) fn send_binary(&mut self, payload: &[u8]) -> Result<(), String> {
-        let stop = AtomicBool::new(false);
-        self.send_binary_until(payload, Instant::now() + Duration::from_secs(2), &stop)
-    }
-
-    pub(crate) fn send_pong(&mut self, payload: &[u8]) -> Result<(), String> {
-        let stop = AtomicBool::new(false);
-        self.send_pong_until(payload, Instant::now() + Duration::from_secs(2), &stop)
-    }
-
-    pub(crate) fn send_close(&mut self) -> Result<(), String> {
-        let stop = AtomicBool::new(false);
-        self.send_close_code_until(
-            Some(1000),
-            Instant::now() + Duration::from_millis(200),
-            &stop,
-        )
-    }
-
     pub(crate) fn shutdown(&mut self) {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }

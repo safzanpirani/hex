@@ -8,6 +8,11 @@ pub(in crate::transcription) trait StreamFeed {
     fn feed(&mut self, samples: &[f32]) -> Result<(), String>;
     fn finalize(&mut self) -> Result<String, String>;
     fn partial(&self) -> Partial;
+    /// Whether this stream owns live partial publication asynchronously (so
+    /// `drive_stream` does not re-publish `stream.partial()` after feeds).
+    fn publishes_partials(&self) -> bool {
+        false
+    }
     /// Raises the clip samples the opening check ignores. Only ever increases.
     fn raise_ignored_head(&mut self, _head: usize) {}
     /// Where the stream's text starts in the audio it heard, in milliseconds,
@@ -620,7 +625,10 @@ pub(in crate::transcription) fn drive_stream(
                     let started = Instant::now();
                     match stream.feed(&samples) {
                         Ok(()) => {
-                            if partials.is_some_and(|partials| partials.publish(stream.partial())) {
+                            if !stream.publishes_partials()
+                                && partials
+                                    .is_some_and(|partials| partials.publish(stream.partial()))
+                            {
                                 stats.partials += 1;
                             }
                         }
@@ -739,6 +747,52 @@ impl Source {
 }
 
 impl Worker {
+    /// Settles one finished, cancelled, or interrupted live stream (local or
+    /// remote) through the engine's single settlement and local-fallback path.
+    pub(super) fn settle_stream_end(
+        &mut self,
+        ended: StreamEnd,
+        source: Source,
+        model: Option<crate::transcription::models::TranscriptionModelId>,
+        closing_mark: bool,
+        partials: Option<&Partials>,
+        next: &mut VecDeque<Command>,
+    ) {
+        match ended {
+            StreamEnd::Finished {
+                result,
+                clip,
+                offline,
+                job,
+                started,
+            } => {
+                let result = result.and_then(|text| check_closing_mark(text, closing_mark));
+                match result {
+                    Ok(text) => job.finish(Ok(Transcribed {
+                        model,
+                        text,
+                        source,
+                        finish_ms: started.elapsed().as_millis() as u64,
+                    })),
+                    Err(_) if job.is_cancelled() => {
+                        job.finish(Err("transcription was abandoned".into()));
+                    }
+                    Err(reason) => {
+                        tracing::warn!(%reason, "live stream unusable; transcribing the full clip");
+                        self.offline(clip, offline, Source::Fallback(reason), started, job);
+                    }
+                }
+            }
+            StreamEnd::Cancelled | StreamEnd::Disconnected => {}
+            StreamEnd::Interrupted(command) => {
+                if let Some(partials) = partials {
+                    partials.publish(Partial::default());
+                }
+                next.push_back(command);
+            }
+        }
+    }
+
     pub(super) fn finish_dictation(
         &mut self,
         pause_chunks: Option<pause_chunks::PauseChunkFinish>,

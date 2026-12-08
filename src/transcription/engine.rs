@@ -219,7 +219,7 @@ impl Partials {
         true
     }
 
-    fn latest(&self) -> Option<Partial> {
+    pub(in crate::transcription) fn latest(&self) -> Option<Partial> {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1378,17 +1378,16 @@ impl Worker {
         commands: &Receiver<Command>,
         next: &mut VecDeque<Command>,
     ) {
-        use crate::transcription::remote_stream as rs;
-        if let Some(out) = rs::run_worker_stream(id, partials, commands, &self.stalled, next) {
-            if let rs::RemoteWorkerOutcome::Fallback(fb) = out {
-                self.offline(
-                    fb.clip,
-                    fb.offline,
-                    Source::Fallback(fb.reason),
-                    fb.started,
-                    fb.job,
-                );
-            }
+        self.running.enter(cancel);
+        if let Some(ended) = crate::transcription::remote_stream::try_run_worker_stream(
+            id,
+            cancel,
+            partials,
+            commands,
+            &self.stalled,
+            next,
+        ) {
+            self.settle_stream_end(ended, Source::RemoteStream, None, false, partials, next);
             return;
         }
         let options = self
@@ -1447,49 +1446,32 @@ impl Worker {
             partials: changes,
             pauses_dropped_ms,
         } = stats;
+        let local_model = model_id(model);
         match ended {
-            Ok(StreamEnd::Finished {
-                result,
-                clip,
-                offline,
-                job,
-                started,
-            }) => {
-                tracing::info!(
-                    audio_ms = clip.len() / 16,
-                    stream_ms = begun.elapsed().as_millis(),
-                    feeds,
-                    feed_ms,
-                    partials = changes,
-                    pauses_dropped_ms,
-                    finish_ms = started.elapsed().as_millis(),
-                    "finished live stream"
+            Ok(ended) => {
+                if let StreamEnd::Finished {
+                    ref clip, started, ..
+                } = ended
+                {
+                    tracing::info!(
+                        audio_ms = clip.len() / 16,
+                        stream_ms = begun.elapsed().as_millis(),
+                        feeds,
+                        feed_ms,
+                        partials = changes,
+                        pauses_dropped_ms,
+                        finish_ms = started.elapsed().as_millis(),
+                        "finished live stream"
+                    );
+                }
+                self.settle_stream_end(
+                    ended,
+                    Source::Stream,
+                    local_model,
+                    closing_mark,
+                    partials,
+                    next,
                 );
-                let result = result.and_then(|text| check_closing_mark(text, closing_mark));
-                match result {
-                    Ok(text) => job.finish(Ok(Transcribed {
-                        model: model_id(model),
-                        text,
-                        source: Source::Stream,
-                        finish_ms: started.elapsed().as_millis() as u64,
-                    })),
-                    Err(_) if job.cancel.is_cancelled() => {
-                        job.finish(Err("transcription was abandoned".into()));
-                    }
-                    Err(reason) => {
-                        tracing::warn!(%reason, "live stream unusable; transcribing the full clip");
-                        self.offline(clip, offline, Source::Fallback(reason), started, job);
-                    }
-                }
-            }
-            Ok(StreamEnd::Cancelled) | Ok(StreamEnd::Disconnected) => {}
-            Ok(StreamEnd::Interrupted(command)) => {
-                // The capture goes on without its stream (a model switch):
-                // its text stops, so the plate hides.
-                if let Some(partials) = partials {
-                    partials.publish(Partial::default());
-                }
-                next.push_back(command);
             }
             Err(error) => tracing::warn!(%error, "could not begin a live stream"),
         }

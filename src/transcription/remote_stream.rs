@@ -1,94 +1,76 @@
-//! Real-time remote streaming speech-to-text over WebSocket (`ws://...`).
+//! Real-time remote streaming speech-to-text over WebSocket (`ws://...`,
+//! stream-asr Protocol v2).
 //!
 //! Plugs behind Hex's existing `StreamFeed` seam so live text, vocabulary,
 //! cleanup, and automatic fallback to local models all keep working while
 //! moving continuous streaming ASR work off the laptop.
 //!
-//! Wire format (stream-asr `PROTOCOL.md`):
+//! Protocol v2 contract (stream-asr `PROTOCOL.md`):
 //! - Opening JSON text frame:
 //!   `{"type":"start","sample_rate":16000,"channels":1,"encoding":"pcm_s16le","vocabulary":[...]}`
-//! - Client streams 16 kHz mono signed 16-bit little-endian PCM in Binary frames.
-//! - Server emits JSON text frames:
-//!   `{"type":"ready",...}`
-//!   `{"type":"partial","text":"...","committed":"...","tentative":"..."}`
-//!   `{"type":"final","text":"..."}`
-//!   `{"type":"error","message":"..."}`
-//! - Client sends `{"type":"end"}` at key release and waits for `"final"`
-//!   (or `{"type":"cancel"}` when dropped before finishing).
+//! - Client waits for `{"type":"ready","protocol_version":2,"utterance_id":"...","queued":...}`
+//!   before sending any binary PCM16LE audio frames.
+//! - Every utterance event (`partial`, `final`, `cancelled`, terminal `error`) is
+//!   validated against the bound `utterance_id`.
+//! - `{"type":"error","terminal":false,...}` is a non-terminal validation error;
+//!   `{"type":"error","terminal":true,"utterance_id":"...",...}` terminates the utterance.
+//! - Client sends `{"type":"end","utterance_id":"..."}` at key release and accepts
+//!   only a matching `final` received after `end` within one release budget.
+//! - One WebSocket per capture; any terminal failure, backpressure, or cancel
+//!   shuts down the socket immediately so the engine falls back to local on the
+//!   retained full clip.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use transcribe_cpp::CancelToken;
 
 use crate::app_settings::RemoteTranscriptionSettings;
 use crate::transcription::engine::streaming::StreamFeed;
 use crate::transcription::engine::{Partial, Partials};
-use crate::transcription::ws_client::{self, Message, WsReader, WsWriter};
+use crate::transcription::ws_client::{self, Message, WsReader, WsShutdown, WsWriter};
 
-/// Short connect timeout so an unreachable server falls back to local immediately.
+/// Pinned stream-asr WebSocket wire protocol version.
+pub(crate) const PROTOCOL_VERSION: u32 = 2;
+
+/// Short connect + `ready` timeout so an unreachable server falls back locally immediately.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Socket poll slice on the reader thread so drops/cancellations finish quickly.
-const READER_POLL: Duration = Duration::from_millis(50);
-/// Write timeout for one PCM16 chunk or control frame.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Maximum wait after sending `{"type":"end"}` before falling back to local.
+const READER_POLL: Duration = Duration::from_millis(25);
+/// Per-write timeout during normal streaming before declaring backpressure/stall.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Maximum wait after release (`finalize`) covering tail + `end` + `final` wait + teardown.
 const FINALIZE_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// Extra finalize budget when `ready.queued` reports another session holds the GPU.
 const QUEUED_FINALIZE_EXTRA: Duration = Duration::from_secs(5);
+/// Bounded teardown grace when gracefully cancelling a healthy stream.
+const TEARDOWN_TIMEOUT: Duration = Duration::from_millis(120);
+/// Bounded outbound queue depth (chunks) for live dictation before abandoning on backpressure.
+const MAX_QUEUED_CHUNKS: usize = 16;
+/// Bounded queued PCM bytes (~4 s of 16 kHz mono PCM16) for live dictation.
+const MAX_QUEUED_AUDIO_BYTES: usize = 128 * 1024;
 /// Chunk size when streaming a pre-recorded clip (100 ms at 16 kHz).
 const CLIP_CHUNK_SAMPLES: usize = 1_600;
 
-#[derive(Default)]
-struct SharedState {
-    partial: Partial,
-    last_revision: Option<u64>,
-    queued: bool,
-    final_text: Option<String>,
-    error: Option<String>,
-    closed: bool,
+/// Returns whether `language` is supported by the English-only remote streaming server.
+pub(crate) fn supports_language(language: &str) -> bool {
+    let normalized = language.trim().to_ascii_lowercase();
+    normalized == "en" || normalized.starts_with("en-") || normalized.starts_with("en_")
 }
 
-#[derive(Deserialize)]
-struct ServerEvent {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    text: Option<String>,
-    #[serde(default)]
-    committed: Option<String>,
-    #[serde(default)]
-    stable: Option<String>,
-    #[serde(default)]
-    tentative: Option<String>,
-    #[serde(default)]
-    revision: Option<u64>,
-    #[serde(default)]
-    queued: Option<bool>,
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-/// Active remote WebSocket ASR stream implementing Hex's `StreamFeed` seam.
-pub(crate) struct RemoteStream {
-    writer: Arc<Mutex<WsWriter>>,
-    shutdown: ws_client::WsShutdown,
-    shared: Arc<(Mutex<SharedState>, Condvar)>,
-    stop: Arc<AtomicBool>,
-    finalized: bool,
-    reader: Option<JoinHandle<()>>,
-    finalize_timeout: Duration,
-}
-
-/// Whether remote streaming STT is currently enabled and configured.
+/// Whether remote streaming STT is currently enabled, configured, and supports
+/// the active transcription language.
 pub(crate) fn active() -> bool {
-    crate::app_settings::remote_transcription().stream_active()
+    let settings = crate::app_settings::remote_transcription();
+    if !settings.stream_active() {
+        return false;
+    }
+    let (_, selection) = crate::app_settings::transcription_selection();
+    supports_language(&selection.language)
 }
 
 /// Stream finalize deadline: gives remote streaming (including a queued session)
@@ -116,14 +98,92 @@ pub(crate) fn f32_to_pcm16le(samples: &[f32]) -> Vec<u8> {
     out
 }
 
+#[derive(Default)]
+struct SharedState {
+    ready: bool,
+    utterance_id: Option<String>,
+    queued: bool,
+    end_sent: bool,
+    release_deadline: Option<Instant>,
+    partial: Partial,
+    last_revision: Option<u64>,
+    final_text: Option<String>,
+    error: Option<String>,
+    closed: bool,
+}
+
+#[derive(Deserialize)]
+struct ServerEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    protocol_version: Option<u32>,
+    #[serde(default)]
+    utterance_id: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    committed: Option<String>,
+    #[serde(default)]
+    stable: Option<String>,
+    #[serde(default)]
+    tentative: Option<String>,
+    #[serde(default)]
+    revision: Option<u64>,
+    #[serde(default)]
+    queued: Option<bool>,
+    #[serde(default)]
+    terminal: Option<bool>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+enum Outbound {
+    Audio(Vec<u8>),
+    Pong(Vec<u8>),
+    End {
+        utterance_id: String,
+        deadline: Instant,
+    },
+    Cancel {
+        utterance_id: String,
+        deadline: Instant,
+    },
+    CloseAck {
+        code: Option<u16>,
+        deadline: Instant,
+    },
+}
+
+/// Active remote WebSocket ASR stream implementing Hex's `StreamFeed` seam.
+pub(crate) struct RemoteStream {
+    outbound: Option<SyncSender<Outbound>>,
+    queued_audio_bytes: Arc<AtomicUsize>,
+    shutdown: WsShutdown,
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    cancel: CancelToken,
+    utterance_id: String,
+    finalized: bool,
+    aborted: bool,
+    reader: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
+    finalize_timeout: Duration,
+}
+
 impl RemoteStream {
-    /// Connects to the configured remote streaming ASR server.
+    /// Connects to the configured remote streaming ASR server, validates
+    /// Protocol v2 `ready`, and binds to the server-assigned `utterance_id`.
     pub(crate) fn connect(
         settings: &RemoteTranscriptionSettings,
         language: &str,
         vocabulary: &[String],
         partials: Option<Partials>,
+        cancel: CancelToken,
     ) -> Result<Self, String> {
+        if !supports_language(language) {
+            return Err("remote streaming ASR only supports English; routing locally".into());
+        }
         let url = settings
             .stream_url
             .as_deref()
@@ -142,6 +202,7 @@ impl RemoteStream {
                 &[]
             },
             partials,
+            cancel,
             CONNECT_TIMEOUT,
             FINALIZE_TIMEOUT,
         )
@@ -155,44 +216,131 @@ impl RemoteStream {
         language: &str,
         vocabulary: &[String],
         partials: Option<Partials>,
+        cancel: CancelToken,
         connect_timeout: Duration,
         finalize_timeout: Duration,
     ) -> Result<Self, String> {
-        let (mut writer, reader, shutdown) = ws_client::connect(
+        if !supports_language(language) {
+            return Err("remote streaming ASR only supports English; routing locally".into());
+        }
+        let connect_deadline = Instant::now() + connect_timeout;
+        let (mut ws_writer, reader, shutdown) = ws_client::connect(
             url,
             allow_plaintext,
             bearer_token,
             connect_timeout,
             WRITE_TIMEOUT,
-            || false,
+            || cancel.is_cancelled(),
         )?;
 
-        let start = build_start_message(language, vocabulary);
-        writer.send_text(&start)?;
-
-        let writer = Arc::new(Mutex::new(writer));
-        let shared = Arc::new((Mutex::new(SharedState::default()), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let reader_handle = spawn_reader(
-            reader,
-            writer.clone(),
+        let start = build_start_message(vocabulary);
+        if let Err(err) = ws_writer.send_text_until(&start, connect_deadline, &stop) {
+            shutdown.shutdown();
+            return Err(err);
+        }
+
+        let shared = Arc::new((Mutex::new(SharedState::default()), Condvar::new()));
+        let queued_audio_bytes = Arc::new(AtomicUsize::new(0));
+        let (outbound_tx, outbound_rx) = mpsc::sync_channel::<Outbound>(MAX_QUEUED_CHUNKS);
+
+        let writer_handle = spawn_writer(
+            ws_writer,
+            outbound_rx,
+            queued_audio_bytes.clone(),
+            shutdown.clone(),
             shared.clone(),
             stop.clone(),
+            cancel.clone(),
+        )?;
+
+        let reader_handle = spawn_reader(
+            reader,
+            outbound_tx.clone(),
+            shutdown.clone(),
+            shared.clone(),
+            stop.clone(),
+            cancel.clone(),
             partials,
         )?;
 
-        Ok(Self {
-            writer,
+        let mut stream = Self {
+            outbound: Some(outbound_tx),
+            queued_audio_bytes,
             shutdown,
             shared,
             stop,
+            cancel,
+            utterance_id: String::new(),
             finalized: false,
+            aborted: false,
             reader: Some(reader_handle),
+            writer: Some(writer_handle),
             finalize_timeout,
-        })
+        };
+
+        // Protocol v2: wait for validated `ready` with protocol_version=2 and
+        // `utterance_id` BEFORE allowing any binary PCM to be sent.
+        match stream.wait_for_ready(connect_deadline) {
+            Ok(utterance_id) => {
+                stream.utterance_id = utterance_id;
+                Ok(stream)
+            }
+            Err(reason) => {
+                stream.abort_socket(&reason);
+                Err(reason)
+            }
+        }
+    }
+
+    fn wait_for_ready(&self, deadline: Instant) -> Result<String, String> {
+        let (lock, condvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err("remote streaming ASR cancelled before ready".into());
+            }
+            if state.ready {
+                return state
+                    .utterance_id
+                    .clone()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| "remote streaming server omitted utterance_id".to_owned());
+            }
+            if let Some(error) = state.error.clone() {
+                return Err(error);
+            }
+            if state.closed {
+                return Err("remote streaming server closed before sending ready".into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("remote streaming server timed out waiting for ready".into());
+            }
+            let (next, _) = condvar
+                .wait_timeout(state, remaining.min(READER_POLL))
+                .unwrap_or_else(|error| error.into_inner());
+            state = next;
+        }
+    }
+
+    fn abort_socket(&mut self, reason: &str) {
+        self.aborted = true;
+        self.stop.store(true, Ordering::Release);
+        {
+            let (lock, condvar) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            state.error.get_or_insert_with(|| reason.to_owned());
+            state.closed = true;
+            condvar.notify_all();
+        }
+        self.shutdown.shutdown();
     }
 
     fn check_alive(&self) -> Result<(), String> {
+        if self.cancel.is_cancelled() {
+            return Err("remote streaming ASR cancelled".into());
+        }
         let state = self
             .shared
             .0
@@ -206,68 +354,157 @@ impl RemoteStream {
         }
         Ok(())
     }
+
+    /// Streams one clip chunk for `hex transcribe` within an overall clip
+    /// deadline, waiting for bounded queue capacity instead of tripping the
+    /// live-dictation non-blocking backpressure cap on burst file reads.
+    fn feed_clip_until(&mut self, samples: &[f32], deadline: Instant) -> Result<(), String> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let pcm = f32_to_pcm16le(samples);
+        let len = pcm.len();
+        loop {
+            self.check_alive()?;
+            if Instant::now() >= deadline {
+                self.abort_socket("remote streaming clip upload timed out");
+                return Err("remote streaming clip upload timed out".into());
+            }
+            let queued = self.queued_audio_bytes.load(Ordering::Acquire);
+            if queued.saturating_add(len) <= MAX_QUEUED_AUDIO_BYTES
+                && let Some(tx) = &self.outbound
+            {
+                match tx.try_send(Outbound::Audio(pcm.clone())) {
+                    Ok(()) => {
+                        self.queued_audio_bytes.fetch_add(len, Ordering::AcqRel);
+                        return Ok(());
+                    }
+                    Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => {
+                        return self
+                            .check_alive()
+                            .and(Err("remote streaming writer stopped".into()));
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 impl StreamFeed for RemoteStream {
+    fn publishes_partials(&self) -> bool {
+        true
+    }
+
     fn feed(&mut self, samples: &[f32]) -> Result<(), String> {
         self.check_alive()?;
         if samples.is_empty() {
             return Ok(());
         }
         let pcm = f32_to_pcm16le(samples);
-        self.writer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .send_binary(&pcm)
+        let len = pcm.len();
+        let queued = self.queued_audio_bytes.load(Ordering::Acquire);
+        if queued.saturating_add(len) > MAX_QUEUED_AUDIO_BYTES {
+            let reason = "remote stream abandoned due to backpressure";
+            self.abort_socket(reason);
+            return Err(reason.into());
+        }
+        let Some(tx) = &self.outbound else {
+            return Err("remote stream outbound channel closed".into());
+        };
+        match tx.try_send(Outbound::Audio(pcm)) {
+            Ok(()) => {
+                self.queued_audio_bytes.fetch_add(len, Ordering::AcqRel);
+                Ok(())
+            }
+            Err(TrySendError::Full(_)) => {
+                let reason = "remote stream abandoned due to backpressure";
+                self.abort_socket(reason);
+                Err(reason.into())
+            }
+            Err(TrySendError::Disconnected(_)) => self
+                .check_alive()
+                .and(Err("remote stream writer stopped".into())),
+        }
     }
 
     fn finalize(&mut self) -> Result<String, String> {
         self.finalized = true;
         self.check_alive()?;
-        let write_result = {
-            let mut writer = self
-                .writer
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            writer.send_text(r#"{"type":"end"}"#)
-        };
+
+        // ONE release budget covering remaining queued PCM drain, `end` write,
+        // waiting for `final`, and teardown.
         let (lock, condvar) = &*self.shared;
-        if let Err(write_error) = write_result {
-            let state = lock.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some(error) = state.error.clone() {
-                return Err(error);
-            }
-            return Err(write_error);
-        }
-        let started = Instant::now();
-        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
-        loop {
-            if let Some(text) = state.final_text.take() {
-                return Ok(tidy_final_text(&text));
-            }
-            if let Some(error) = state.error.clone() {
-                return Err(error);
-            }
-            if state.closed {
-                return Err("remote streaming server closed before sending final text".into());
-            }
+        let release_deadline = {
+            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
             let timeout = if state.queued {
                 self.finalize_timeout.saturating_add(QUEUED_FINALIZE_EXTRA)
             } else {
                 self.finalize_timeout
             };
-            let remaining = timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(format!(
-                    "remote streaming server timed out waiting for final text after {} ms",
-                    timeout.as_millis()
-                ));
-            }
-            let (next, _) = condvar
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(|error| error.into_inner());
-            state = next;
+            let deadline = Instant::now() + timeout;
+            state.end_sent = true;
+            state.release_deadline = Some(deadline);
+            deadline
+        };
+
+        let enqueue_result = self.outbound.as_ref().map_or(
+            Err(TrySendError::Disconnected(Outbound::End {
+                utterance_id: self.utterance_id.clone(),
+                deadline: release_deadline,
+            })),
+            |tx| {
+                tx.try_send(Outbound::End {
+                    utterance_id: self.utterance_id.clone(),
+                    deadline: release_deadline,
+                })
+            },
+        );
+        if let Err(err) = enqueue_result {
+            let reason = match err {
+                TrySendError::Full(_) => "remote stream abandoned due to backpressure at release",
+                TrySendError::Disconnected(_) => "remote stream writer closed before end",
+            };
+            let existing_error = lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .error
+                .clone();
+            let final_err = existing_error.unwrap_or_else(|| reason.to_owned());
+            self.abort_socket(&final_err);
+            return Err(final_err);
         }
+
+        let outcome = {
+            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            loop {
+                if let Some(text) = state.final_text.take() {
+                    break Ok(tidy_final_text(&text));
+                }
+                if let Some(error) = state.error.clone() {
+                    break Err(error);
+                }
+                if state.closed {
+                    break Err("remote streaming server closed before sending final text".into());
+                }
+                if self.cancel.is_cancelled() {
+                    break Err("remote streaming ASR cancelled during finalize".into());
+                }
+                let remaining = release_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break Err("remote streaming server timed out waiting for final text".into());
+                }
+                let (next, _) = condvar
+                    .wait_timeout(state, remaining.min(READER_POLL))
+                    .unwrap_or_else(|error| error.into_inner());
+                state = next;
+            }
+        };
+        if let Err(ref reason) = outcome {
+            self.abort_socket(reason);
+        }
+        outcome
     }
 
     fn partial(&self) -> Partial {
@@ -282,19 +519,32 @@ impl StreamFeed for RemoteStream {
 
 impl Drop for RemoteStream {
     fn drop(&mut self) {
+        let should_send_cancel = !self.finalized
+            && !self.aborted
+            && !self.cancel.is_cancelled()
+            && !self.utterance_id.is_empty();
+        if should_send_cancel && let Some(tx) = &self.outbound {
+            let deadline = Instant::now() + TEARDOWN_TIMEOUT;
+            let _ = tx.try_send(Outbound::Cancel {
+                utterance_id: self.utterance_id.clone(),
+                deadline,
+            });
+            let _ = tx.try_send(Outbound::CloseAck {
+                code: Some(1000),
+                deadline,
+            });
+        }
+        // Drop sender so writer exits once drained (or immediately if aborted).
+        self.outbound.take();
+        if !should_send_cancel {
+            self.stop.store(true, Ordering::Release);
+            self.shutdown.shutdown();
+        }
+        if let Some(handle) = self.writer.take() {
+            let _ = handle.join();
+        }
         self.stop.store(true, Ordering::Release);
         self.shutdown.shutdown();
-        {
-            let mut writer = self
-                .writer
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if !self.finalized {
-                let _ = writer.send_text(r#"{"type":"cancel"}"#);
-            }
-            let _ = writer.send_close();
-            writer.shutdown();
-        }
         if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }
@@ -309,6 +559,9 @@ pub(crate) fn transcribe_clip(
     language: &str,
     vocabulary: &[String],
 ) -> Result<String, String> {
+    if !supports_language(language) {
+        return Err("remote streaming ASR only supports English; routing locally".into());
+    }
     let url = settings
         .stream_url
         .as_deref()
@@ -318,6 +571,7 @@ pub(crate) fn transcribe_clip(
     let token = settings.resolve_bearer_token()?;
     let audio_ms = (samples.len() as u64 * 1_000) / 16_000;
     let clip_timeout = Duration::from_secs(5) + Duration::from_millis(audio_ms / 2);
+    let upload_deadline = Instant::now() + clip_timeout;
     let mut stream = RemoteStream::connect_with_timeouts(
         url,
         settings.allow_plaintext,
@@ -329,16 +583,17 @@ pub(crate) fn transcribe_clip(
             &[]
         },
         None,
+        CancelToken::new(),
         CONNECT_TIMEOUT,
         clip_timeout,
     )?;
     for chunk in samples.chunks(CLIP_CHUNK_SAMPLES) {
-        stream.feed(chunk)?;
+        stream.feed_clip_until(chunk, upload_deadline)?;
     }
     stream.finalize()
 }
 
-fn build_start_message(_language: &str, vocabulary: &[String]) -> String {
+fn build_start_message(vocabulary: &[String]) -> String {
     if vocabulary.is_empty() {
         serde_json::json!({
             "type": "start",
@@ -365,11 +620,119 @@ fn tidy_final_text(raw: &str) -> String {
     crate::dictation::vocabulary::correct_sounds_like_text(&text)
 }
 
-fn spawn_reader(
-    mut reader: WsReader,
-    writer: Arc<Mutex<WsWriter>>,
+fn classify_server_error_code(code: Option<&str>) -> &'static str {
+    match code.map(str::trim) {
+        Some("server_busy") => "server_busy",
+        Some("engine_unhealthy") => "engine_unhealthy",
+        Some("session_too_long") => "session_too_long",
+        Some("idle_timeout") => "idle_timeout",
+        Some("queue_timeout") => "queue_timeout",
+        Some("lease_timeout") => "lease_timeout",
+        Some("finalize_timeout") => "finalize_timeout",
+        Some("inference_timeout") => "inference_timeout",
+        Some("inference_error") => "inference_error",
+        Some("invalid_json") => "invalid_json",
+        Some("invalid_message") => "invalid_message",
+        Some("unknown_type") => "unknown_type",
+        Some("invalid_geometry") => "invalid_geometry",
+        Some("invalid_final_mode") => "invalid_final_mode",
+        Some("invalid_audio_format") => "invalid_audio_format",
+        Some("invalid_vocabulary") => "invalid_vocabulary",
+        Some("start_error") => "start_error",
+        _ => "server_error",
+    }
+}
+
+fn spawn_writer(
+    mut writer: WsWriter,
+    rx: mpsc::Receiver<Outbound>,
+    queued_audio_bytes: Arc<AtomicUsize>,
+    shutdown: WsShutdown,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     stop: Arc<AtomicBool>,
+    cancel: CancelToken,
+) -> Result<JoinHandle<()>, String> {
+    thread::Builder::new()
+        .name("remote-asr-writer".into())
+        .spawn(move || {
+            let (lock, condvar) = &*shared;
+            while let Ok(msg) = rx.recv() {
+                if stop.load(Ordering::Acquire) || cancel.is_cancelled() {
+                    break;
+                }
+                let release_cap = lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .release_deadline;
+                let result = match msg {
+                    Outbound::Audio(pcm) => {
+                        let len = pcm.len();
+                        let deadline = release_cap.map_or(Instant::now() + WRITE_TIMEOUT, |cap| {
+                            cap.min(Instant::now() + WRITE_TIMEOUT)
+                        });
+                        let res = writer.send_binary_until(&pcm, deadline, &stop);
+                        queued_audio_bytes.fetch_sub(len, Ordering::AcqRel);
+                        res
+                    }
+                    Outbound::Pong(payload) => {
+                        let deadline = release_cap.map_or(Instant::now() + WRITE_TIMEOUT, |cap| {
+                            cap.min(Instant::now() + WRITE_TIMEOUT)
+                        });
+                        writer.send_pong_until(&payload, deadline, &stop)
+                    }
+                    Outbound::End {
+                        utterance_id,
+                        deadline,
+                    } => {
+                        let frame = serde_json::json!({
+                            "type": "end",
+                            "utterance_id": utterance_id,
+                        })
+                        .to_string();
+                        writer.send_text_until(&frame, deadline, &stop)
+                    }
+                    Outbound::Cancel {
+                        utterance_id,
+                        deadline,
+                    } => {
+                        let frame = serde_json::json!({
+                            "type": "cancel",
+                            "utterance_id": utterance_id,
+                        })
+                        .to_string();
+                        let _ = writer.send_text_until(&frame, deadline, &stop);
+                        Ok(())
+                    }
+                    Outbound::CloseAck { code, deadline } => {
+                        let _ = writer.send_close_code_until(code, deadline, &stop);
+                        break;
+                    }
+                };
+                if let Err(error) = result {
+                    if !stop.load(Ordering::Acquire) {
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.final_text.is_none() {
+                            state.error.get_or_insert(error);
+                        }
+                        state.closed = true;
+                        condvar.notify_all();
+                        shutdown.shutdown();
+                    }
+                    break;
+                }
+            }
+            writer.shutdown();
+        })
+        .map_err(|_| "could not spawn remote ASR writer thread".to_owned())
+}
+
+fn spawn_reader(
+    mut reader: WsReader,
+    outbound: SyncSender<Outbound>,
+    shutdown: WsShutdown,
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    cancel: CancelToken,
     partials: Option<Partials>,
 ) -> Result<JoinHandle<()>, String> {
     reader.set_read_timeout(READER_POLL);
@@ -378,76 +741,88 @@ fn spawn_reader(
         .spawn(move || {
             let (lock, condvar) = &*shared;
             while !stop.load(Ordering::Acquire) {
+                if cancel.is_cancelled() {
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state
+                        .error
+                        .get_or_insert_with(|| "remote streaming ASR cancelled".into());
+                    state.closed = true;
+                    condvar.notify_all();
+                    shutdown.shutdown();
+                    break;
+                }
                 match reader.read_message(&stop) {
                     Ok(None) => continue,
                     Ok(Some(Message::Ping(payload))) => {
-                        let _ = writer
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .send_pong(&payload);
+                        let _ = outbound.try_send(Outbound::Pong(payload));
                     }
                     Ok(Some(Message::Pong(_))) | Ok(Some(Message::Binary(_))) => {}
-                    Ok(Some(Message::Close(_))) => {
-                        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                    Ok(Some(Message::Close(code))) => {
+                        let _ = outbound.try_send(Outbound::CloseAck {
+                            code: code.or(Some(1000)),
+                            deadline: Instant::now() + TEARDOWN_TIMEOUT,
+                        });
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                         state.closed = true;
                         condvar.notify_all();
                         break;
                     }
                     Ok(Some(Message::Text(text))) => {
-                        if handle_server_event(&text, lock, condvar, partials.as_ref()) {
+                        if handle_server_event(&text, lock, condvar, &stop, partials.as_ref()) {
+                            shutdown.shutdown();
                             break;
                         }
                     }
                     Err(error) => {
-                        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                         if !stop.load(Ordering::Acquire) && state.final_text.is_none() {
                             state.error.get_or_insert(error);
                         }
                         state.closed = true;
                         condvar.notify_all();
+                        shutdown.shutdown();
                         break;
                     }
                 }
             }
         })
-        .map_err(|error| format!("could not spawn remote ASR reader thread: {error}"))
+        .map_err(|_| "could not spawn remote ASR reader thread".to_owned())
 }
 
-/// Runs stream `id` through the remote WebSocket ASR server when enabled and
-/// reachable, returning `Some(outcome)`; returns `None` to fall through to local.
-pub(in crate::transcription) fn run_worker_stream(
+/// Runs stream `id` through the remote WebSocket ASR server when enabled,
+/// English, and reachable; returns `Some(StreamEnd)` for the engine's existing
+/// settlement/fallback path, or `None` to fall through to local streaming.
+pub(in crate::transcription) fn try_run_worker_stream(
     id: u64,
+    cancel: &CancelToken,
     partials: Option<&Partials>,
     commands: &std::sync::mpsc::Receiver<crate::transcription::engine::Command>,
     stalled: &AtomicBool,
     next: &mut std::collections::VecDeque<crate::transcription::engine::Command>,
-) -> Option<RemoteWorkerOutcome> {
-    let (ended, _) = try_run_worker_stream(id, partials, commands, stalled, next)?;
-    Some(finish_worker_stream(ended, partials, next))
-}
-
-fn try_run_worker_stream(
-    id: u64,
-    partials: Option<&Partials>,
-    commands: &std::sync::mpsc::Receiver<crate::transcription::engine::Command>,
-    stalled: &AtomicBool,
-    next: &mut std::collections::VecDeque<crate::transcription::engine::Command>,
-) -> Option<(crate::transcription::engine::StreamEnd, Instant)> {
+) -> Option<crate::transcription::engine::StreamEnd> {
     let settings = crate::app_settings::remote_transcription();
     if !settings.stream_active() {
         return None;
     }
     let (_, selection) = crate::app_settings::transcription_selection();
+    if !supports_language(&selection.language) {
+        return None;
+    }
     let vocab = crate::dictation::vocabulary::remote_stream_terms();
     let begun = Instant::now();
-    let mut remote =
-        match RemoteStream::connect(&settings, &selection.language, &vocab, partials.cloned()) {
-            Ok(stream) => stream,
-            Err(reason) => {
-                tracing::warn!(%reason, "remote streaming ASR unreachable; falling back to local");
-                return None;
-            }
-        };
+    let mut remote = match RemoteStream::connect(
+        &settings,
+        &selection.language,
+        &vocab,
+        partials.cloned(),
+        cancel.clone(),
+    ) {
+        Ok(stream) => stream,
+        Err(reason) => {
+            tracing::warn!(%reason, "remote streaming ASR unreachable; falling back to local");
+            return None;
+        }
+    };
     let mut stats = crate::transcription::engine::streaming::FeedStats::default();
     let ended = crate::transcription::engine::streaming::drive_stream(
         id,
@@ -465,88 +840,16 @@ fn try_run_worker_stream(
         partials = stats.partials,
         "remote streaming ASR session ended"
     );
-    Some((ended, begun))
+    Some(ended)
 }
 
-/// Payload handed back to the engine worker for local offline fallback.
-pub(in crate::transcription) struct RemoteFallback {
-    pub(in crate::transcription) clip: Vec<f32>,
-    pub(in crate::transcription) offline: crate::transcription::engine::Offline,
-    pub(in crate::transcription) reason: String,
-    pub(in crate::transcription) started: Instant,
-    pub(in crate::transcription) job: crate::transcription::engine::Job,
-}
-
-/// Outcome of handling a remote streaming session in the engine worker.
-pub(in crate::transcription) enum RemoteWorkerOutcome {
-    Done,
-    Fallback(RemoteFallback),
-}
-
-/// Completes a finished/interrupted remote stream session, returning `Fallback`
-/// when the worker should fall back to local offline transcription on `clip`.
-fn finish_worker_stream(
-    ended: crate::transcription::engine::StreamEnd,
-    partials: Option<&Partials>,
-    next: &mut std::collections::VecDeque<crate::transcription::engine::Command>,
-) -> RemoteWorkerOutcome {
-    use crate::transcription::engine::{Source, StreamEnd, Transcribed};
-    match ended {
-        StreamEnd::Finished {
-            result: Ok(text),
-            job,
-            started,
-            ..
-        } => {
-            job.finish(Ok(Transcribed {
-                model: None,
-                text,
-                source: Source::RemoteStream,
-                finish_ms: started.elapsed().as_millis() as u64,
-            }));
-            RemoteWorkerOutcome::Done
-        }
-        StreamEnd::Finished {
-            result: Err(_),
-            job,
-            ..
-        } if job.is_cancelled() => {
-            job.finish(Err("transcription was abandoned".into()));
-            RemoteWorkerOutcome::Done
-        }
-        StreamEnd::Finished {
-            result: Err(reason),
-            clip,
-            offline,
-            job,
-            started,
-        } => {
-            tracing::warn!(%reason, "remote stream failed; falling back to local");
-            RemoteWorkerOutcome::Fallback(RemoteFallback {
-                clip,
-                offline,
-                reason,
-                started,
-                job,
-            })
-        }
-        StreamEnd::Interrupted(cmd) => {
-            if let Some(partials) = partials {
-                partials.publish(Partial::default());
-            }
-            next.push_back(cmd);
-            RemoteWorkerOutcome::Done
-        }
-        StreamEnd::Cancelled | StreamEnd::Disconnected => RemoteWorkerOutcome::Done,
-    }
-}
-
-/// Processes one server JSON text frame; returns `true` once a terminal event
-/// (`final` or `error`) has been recorded.
+/// Processes one Protocol v2 server JSON text frame; returns `true` once a
+/// terminal event (`final`, `cancelled`, or terminal `error`) has been recorded.
 fn handle_server_event(
     payload: &str,
     lock: &Mutex<SharedState>,
     condvar: &Condvar,
+    stop: &AtomicBool,
     partials: Option<&Partials>,
 ) -> bool {
     let Ok(event) = serde_json::from_str::<ServerEvent>(payload) else {
@@ -555,11 +858,34 @@ fn handle_server_event(
     };
     match event.kind.as_str() {
         "ready" => {
-            if let Some(queued) = event.queued {
-                let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
-                state.queued = queued;
-                condvar.notify_all();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.ready {
+                return false;
             }
+            if event.protocol_version != Some(PROTOCOL_VERSION) {
+                state.error.get_or_insert_with(|| {
+                    "remote ASR server reported unsupported protocol version".into()
+                });
+                state.closed = true;
+                condvar.notify_all();
+                return true;
+            }
+            let Some(utterance_id) = event
+                .utterance_id
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty())
+            else {
+                state
+                    .error
+                    .get_or_insert_with(|| "remote ASR ready frame omitted utterance_id".into());
+                state.closed = true;
+                condvar.notify_all();
+                return true;
+            };
+            state.ready = true;
+            state.utterance_id = Some(utterance_id);
+            state.queued = event.queued.unwrap_or(false);
+            condvar.notify_all();
             false
         }
         "partial" => {
@@ -576,52 +902,85 @@ fn handle_server_event(
                 }
             };
             let next = crate::transcription::cjk_spacing::tidy_partial(next);
-            let accepted = {
-                let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
-                // Revisions may skip values; reject only strictly older revisions.
-                if let (Some(rev), Some(last)) = (event.revision, state.last_revision)
-                    && rev < last
-                {
-                    false
-                } else {
-                    if let Some(rev) = event.revision {
-                        state.last_revision = Some(rev);
-                    }
-                    state.partial = next.clone();
-                    true
-                }
-            };
-            if accepted && let Some(partials) = partials {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if stop.load(Ordering::Acquire) || !state.ready {
+                return false;
+            }
+            if state.utterance_id.as_deref() != event.utterance_id.as_deref() {
+                return false;
+            }
+            if let (Some(rev), Some(last)) = (event.revision, state.last_revision)
+                && rev <= last
+            {
+                return false;
+            }
+            if let Some(rev) = event.revision {
+                state.last_revision = Some(rev);
+            }
+            state.partial = next.clone();
+            // Reader exclusively owns remote partial publication, serialized
+            // under the state lock so out-of-order HUD rollbacks cannot occur.
+            if let Some(partials) = partials {
                 partials.publish(next);
             }
             false
         }
         "final" => {
-            let text = event.text.unwrap_or_default();
-            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
-            state.final_text = Some(text);
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.ready || state.utterance_id.as_deref() != event.utterance_id.as_deref() {
+                return false;
+            }
+            if !state.end_sent {
+                state
+                    .error
+                    .get_or_insert_with(|| "remote ASR sent premature final before end".into());
+                state.closed = true;
+                condvar.notify_all();
+                return true;
+            }
+            state.final_text = Some(event.text.unwrap_or_default());
             condvar.notify_all();
             true
         }
         "cancelled" => {
-            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.ready || state.utterance_id.as_deref() != event.utterance_id.as_deref() {
+                return false;
+            }
             state
                 .error
                 .get_or_insert_with(|| "remote ASR utterance was cancelled".into());
+            state.closed = true;
             condvar.notify_all();
             true
         }
         "error" => {
-            let body = event
-                .message
-                .or(event.error)
-                .unwrap_or_else(|| "remote ASR server reported an error".into());
-            let message = match event.code.as_deref().filter(|code| !code.is_empty()) {
-                Some(code) => format!("{code}: {body}"),
-                None => body,
-            };
-            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
-            state.error.get_or_insert(message);
+            let code = classify_server_error_code(event.code.as_deref());
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Before `ready`, any error (even terminal=false like server_busy) aborts start.
+            if !state.ready {
+                state
+                    .error
+                    .get_or_insert_with(|| format!("remote ASR start rejected ({code})"));
+                state.closed = true;
+                condvar.notify_all();
+                return true;
+            }
+            // Protocol v2: terminal=false after ready is a non-terminal validation error.
+            if event.terminal == Some(false) {
+                tracing::debug!(code, "remote ASR reported non-terminal validation error");
+                return false;
+            }
+            // Terminal utterance error: must match our utterance_id when one is present.
+            if let Some(id) = event.utterance_id.as_deref()
+                && state.utterance_id.as_deref() != Some(id)
+            {
+                return false;
+            }
+            state
+                .error
+                .get_or_insert_with(|| format!("remote ASR terminal error ({code})"));
+            state.closed = true;
             condvar.notify_all();
             true
         }
@@ -635,6 +994,35 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
 
     use super::*;
+
+    fn handshake_server(stream: &mut TcpStream) -> String {
+        let mut req = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0);
+            req.extend_from_slice(&buf[..n]);
+        }
+        let text = String::from_utf8_lossy(&req).into_owned();
+        let key = text
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_owned())
+            })
+            .unwrap();
+        let accept = ws_client::accept_key(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+        text
+    }
 
     fn read_client_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
         let mut head = [0u8; 2];
@@ -652,22 +1040,19 @@ mod tests {
             127 => {
                 let mut ext = [0u8; 8];
                 stream.read_exact(&mut ext).ok()?;
-                u64::from_be_bytes(ext) as usize
+                usize::try_from(u64::from_be_bytes(ext)).ok()?
             }
-            _ => unreachable!(),
+            _ => return None,
         };
-        let mask = if masked {
-            let mut m = [0u8; 4];
-            stream.read_exact(&mut m).ok()?;
-            Some(m)
-        } else {
-            None
-        };
+        let mut mask = [0u8; 4];
+        if masked {
+            stream.read_exact(&mut mask).ok()?;
+        }
         let mut payload = vec![0u8; len];
         if len > 0 {
             stream.read_exact(&mut payload).ok()?;
         }
-        if let Some(mask) = mask {
+        if masked {
             for (i, b) in payload.iter_mut().enumerate() {
                 *b ^= mask[i & 3];
             }
@@ -677,7 +1062,7 @@ mod tests {
 
     fn send_server_text(stream: &mut TcpStream, text: &str) {
         let bytes = text.as_bytes();
-        let mut frame = Vec::with_capacity(bytes.len() + 10);
+        let mut frame = Vec::with_capacity(bytes.len() + 4);
         frame.push(0x81);
         if bytes.len() < 126 {
             frame.push(bytes.len() as u8);
@@ -690,181 +1075,175 @@ mod tests {
         let _ = stream.flush();
     }
 
-    fn handshake_server(stream: &mut TcpStream) -> String {
-        let mut buf = Vec::new();
-        let mut byte = [0u8; 1];
-        while !buf.ends_with(b"\r\n\r\n") {
-            stream.read_exact(&mut byte).unwrap();
-            buf.push(byte[0]);
-        }
-        let req = String::from_utf8(buf).unwrap();
-        let key = req
-            .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                k.trim()
-                    .eq_ignore_ascii_case("sec-websocket-key")
-                    .then(|| v.trim().to_owned())
-            })
-            .unwrap();
-        let accept = ws_client::accept_key(&key);
-        let resp = format!(
-            "HTTP/1.1 101 Switching Protocols\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        stream.write_all(resp.as_bytes()).unwrap();
-        stream.flush().unwrap();
-        req
+    fn ready_v2(utterance_id: &str, queued: bool) -> String {
+        serde_json::json!({
+            "type": "ready",
+            "protocol_version": 2,
+            "utterance_id": utterance_id,
+            "queued": queued,
+        })
+        .to_string()
     }
 
     #[test]
-    fn streams_pcm16_receives_partials_and_final_text() {
+    fn non_english_languages_route_locally() {
+        assert!(supports_language("en"));
+        assert!(supports_language("en-US"));
+        assert!(supports_language("EN_GB"));
+        assert!(!supports_language("fr"));
+        assert!(!supports_language("es"));
+        assert!(!supports_language("ja"));
+        assert!(!supports_language("auto"));
+
+        let err = RemoteStream::connect_with_timeouts(
+            "ws://127.0.0.1:9/v1/stream",
+            true,
+            None,
+            "fr",
+            &[],
+            None,
+            CancelToken::new(),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("English"), "got: {err}");
+    }
+
+    #[test]
+    fn waits_for_v2_ready_scopes_by_utterance_id_and_sends_id_on_end() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let headers = handshake_server(&mut sock);
-            assert!(headers.contains("Authorization: Bearer secret-tok"));
-
-            // Expect opening start frame with vocabulary
-            let (op, cfg) = read_client_frame(&mut sock).unwrap();
+            let req = handshake_server(&mut sock);
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer secret-tok")
+            );
+            let (op, start_bytes) = read_client_frame(&mut sock).unwrap();
             assert_eq!(op, 0x1);
-            let cfg_json: serde_json::Value = serde_json::from_slice(&cfg).unwrap();
-            assert_eq!(cfg_json["type"], "start");
-            assert_eq!(cfg_json["sample_rate"], 16_000);
+            let start_json: serde_json::Value = serde_json::from_slice(&start_bytes).unwrap();
+            assert_eq!(start_json["type"], "start");
+            assert_eq!(start_json["sample_rate"], 16000);
             assert_eq!(
-                cfg_json["vocabulary"],
+                start_json["vocabulary"],
                 serde_json::json!(["Parakeet", "Hex"])
             );
-            send_server_text(&mut sock, r#"{"type":"ready","session_id":"test-1"}"#);
 
-            // Receive first binary PCM16 chunk and emit a partial with committed+tentative
-            let (op, audio1) = read_client_frame(&mut sock).unwrap();
+            // Delay ready slightly; client must NOT send PCM before ready arrives!
+            thread::sleep(Duration::from_millis(20));
+            send_server_text(&mut sock, &ready_v2("utt-42", false));
+
+            let (op, audio_bytes) = read_client_frame(&mut sock).unwrap();
             assert_eq!(op, 0x2);
-            assert_eq!(audio1.len(), 320); // 160 samples * 2 bytes
+            assert_eq!(audio_bytes.len(), 320);
+
+            // Event from another utterance_id must be ignored.
             send_server_text(
                 &mut sock,
-                r#"{"type":"partial","text":"hello world","committed":"hello","tentative":" world"}"#,
+                r#"{"type":"partial","utterance_id":"utt-OTHER","text":"wrong","committed":"wrong","tentative":"","revision":99}"#,
+            );
+            // Non-terminal validation error leaves utterance alive.
+            send_server_text(
+                &mut sock,
+                r#"{"type":"error","terminal":false,"code":"invalid_json","message":"secret peer text"}"#,
+            );
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","utterance_id":"utt-42","text":"hello world","committed":"hello","tentative":" world","revision":2}"#,
             );
 
-            // Wait for end frame and emit final
-            let (op, end) = read_client_frame(&mut sock).unwrap();
+            let (op, end_bytes) = read_client_frame(&mut sock).unwrap();
             assert_eq!(op, 0x1);
-            let end_json: serde_json::Value = serde_json::from_slice(&end).unwrap();
+            let end_json: serde_json::Value = serde_json::from_slice(&end_bytes).unwrap();
             assert_eq!(end_json["type"], "end");
-            send_server_text(&mut sock, r#"{"type":"final","text":"Hello world."}"#);
+            assert_eq!(end_json["utterance_id"], "utt-42");
+
+            // Mismatched final ignored; matching final accepted.
+            send_server_text(
+                &mut sock,
+                r#"{"type":"final","utterance_id":"utt-OTHER","text":"wrong"}"#,
+            );
+            send_server_text(
+                &mut sock,
+                r#"{"type":"final","utterance_id":"utt-42","text":"Hello world."}"#,
+            );
         });
 
         let partials = Partials::default();
         let mut stream = RemoteStream::connect_with_timeouts(
-            &format!("ws://127.0.0.1:{port}/ws"),
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
             true,
             Some("secret-tok"),
             "en",
             &["Parakeet".into(), "Hex".into()],
             Some(partials.clone()),
-            Duration::from_secs(1),
+            CancelToken::new(),
+            Duration::from_secs(2),
             Duration::from_secs(2),
         )
         .unwrap();
-
-        stream.feed(&vec![0.25; 160]).unwrap();
-        // Wait briefly for reader thread to receive partial
+        assert!(stream.publishes_partials());
+        stream.feed(&vec![0.25_f32; 160]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
-        while stream.partial().stable.is_empty() && Instant::now() < deadline {
+        while partials.latest().as_ref().map(|p| p.stable.as_str()) != Some("hello")
+            && Instant::now() < deadline
+        {
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(stream.partial().stable, "hello");
-        assert_eq!(stream.partial().tentative, " world");
-
-        let final_text = stream.finalize().unwrap();
-        assert_eq!(final_text, "Hello world.");
+        let shown = partials.latest().unwrap();
+        assert_eq!(shown.stable, "hello");
+        assert_eq!(shown.tentative, " world");
+        assert_eq!(stream.finalize().unwrap(), "Hello world.");
         drop(stream);
         server.join().unwrap();
     }
 
     #[test]
-    fn unreachable_server_returns_error_quickly_for_local_fallback() {
+    fn rejects_unsupported_protocol_version_and_premature_final_before_end() {
+        // 1. Unsupported protocol_version in ready
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        drop(listener);
-
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = handshake_server(&mut sock);
+            let _ = read_client_frame(&mut sock);
+            send_server_text(
+                &mut sock,
+                r#"{"type":"ready","protocol_version":1,"utterance_id":"u1","queued":false}"#,
+            );
+        });
         let err = RemoteStream::connect_with_timeouts(
-            &format!("ws://127.0.0.1:{port}"),
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
             true,
             None,
             "en",
             &[],
             None,
-            Duration::from_millis(300),
-            Duration::from_millis(500),
+            CancelToken::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
         )
         .err()
         .unwrap();
-        assert!(err.contains("could not connect"));
-    }
-
-    #[test]
-    fn server_error_event_aborts_finalize_for_local_fallback() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let _ = handshake_server(&mut sock);
-            let _ = read_client_frame(&mut sock); // start
-            let _ = read_client_frame(&mut sock); // end
-            send_server_text(
-                &mut sock,
-                r#"{"type":"error","message":"model overloaded"}"#,
-            );
-        });
-
-        let mut stream = RemoteStream::connect_with_timeouts(
-            &format!("ws://127.0.0.1:{port}"),
-            true,
-            None,
-            "en",
-            &[],
-            None,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        )
-        .unwrap();
-        let err = stream.finalize().unwrap_err();
-        assert!(err.contains("model overloaded"));
-        drop(stream);
+        assert!(err.contains("protocol version"), "got: {err}");
         server.join().unwrap();
-    }
 
-    #[test]
-    fn tolerates_skipped_revisions_and_retraction_to_empty() {
+        // 2. Premature final before `end` -> error for local fallback
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let _ = handshake_server(&mut sock);
-            let _ = read_client_frame(&mut sock); // start
-            send_server_text(&mut sock, r#"{"type":"ready","queued":false}"#);
-            let _ = read_client_frame(&mut sock); // audio 1
+            let _ = read_client_frame(&mut sock);
+            send_server_text(&mut sock, &ready_v2("utt-premature", false));
             send_server_text(
                 &mut sock,
-                r#"{"type":"partial","text":"one","committed":"","tentative":"one","revision":1}"#,
+                r#"{"type":"final","utterance_id":"utt-premature","text":"too early"}"#,
             );
-            // Skip revisions 2, 3, 4 and retract to empty, then jump to revision 9
-            send_server_text(
-                &mut sock,
-                r#"{"type":"partial","text":"","committed":"","tentative":"","revision":5}"#,
-            );
-            send_server_text(
-                &mut sock,
-                r#"{"type":"partial","text":"hello there","committed":"hello","tentative":" there","revision":9}"#,
-            );
-            let _ = read_client_frame(&mut sock); // end
-            send_server_text(&mut sock, r#"{"type":"final","text":"Hello there."}"#);
         });
-
         let mut stream = RemoteStream::connect_with_timeouts(
             &format!("ws://127.0.0.1:{port}/v1/stream"),
             true,
@@ -872,36 +1251,99 @@ mod tests {
             "en",
             &[],
             None,
+            CancelToken::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let err = stream.finalize().unwrap_err();
+        assert!(err.contains("premature final"), "got: {err}");
+        drop(stream);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn tolerates_skipped_revisions_retraction_and_rejects_stale_or_duplicate_revisions() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = handshake_server(&mut sock);
+            let _ = read_client_frame(&mut sock);
+            send_server_text(&mut sock, &ready_v2("utt-rev", false));
+            let _ = read_client_frame(&mut sock); // audio
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","utterance_id":"utt-rev","text":"one","committed":"","tentative":"one","revision":1}"#,
+            );
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","utterance_id":"utt-rev","text":"","committed":"","tentative":"","revision":5}"#,
+            );
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","utterance_id":"utt-rev","text":"hello there","committed":"hello","tentative":" there","revision":9}"#,
+            );
+            // Stale revision 3 and duplicate revision 9 must NOT roll back HUD
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","utterance_id":"utt-rev","text":"old","committed":"old","tentative":"","revision":3}"#,
+            );
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","utterance_id":"utt-rev","text":"dup","committed":"dup","tentative":"","revision":9}"#,
+            );
+            let _ = read_client_frame(&mut sock); // end
+            send_server_text(
+                &mut sock,
+                r#"{"type":"final","utterance_id":"utt-rev","text":"Hello there."}"#,
+            );
+        });
+
+        let partials = Partials::default();
+        let mut stream = RemoteStream::connect_with_timeouts(
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
+            true,
+            None,
+            "en",
+            &[],
+            Some(partials.clone()),
+            CancelToken::new(),
             Duration::from_secs(1),
             Duration::from_secs(2),
         )
         .unwrap();
         stream.feed(&vec![0.1; 160]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
-        while stream.partial().stable != "hello" && Instant::now() < deadline {
+        while partials.latest().as_ref().map(|p| p.stable.as_str()) != Some("hello")
+            && Instant::now() < deadline
+        {
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(stream.partial().stable, "hello");
-        assert_eq!(stream.partial().tentative, " there");
+        thread::sleep(Duration::from_millis(40));
+        let shown = partials.latest().unwrap();
+        assert_eq!(shown.stable, "hello");
+        assert_eq!(shown.tentative, " there");
         assert_eq!(stream.finalize().unwrap(), "Hello there.");
         drop(stream);
         server.join().unwrap();
     }
 
     #[test]
-    fn preserves_server_error_event_followed_immediately_by_close() {
+    fn preserves_classified_error_code_on_error_plus_close_without_leaking_peer_message() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let _ = handshake_server(&mut sock);
-            let _ = read_client_frame(&mut sock); // start
+            let _ = read_client_frame(&mut sock);
+            send_server_text(&mut sock, &ready_v2("utt-err", false));
             send_server_text(
                 &mut sock,
-                r#"{"type":"error","code":"server_busy","message":"queue full"}"#,
+                r#"{"type":"error","utterance_id":"utt-err","terminal":true,"code":"server_busy","message":"INTERNAL_PEER_TEXT_DO_NOT_LOG"}"#,
             );
-            // Send WebSocket Close frame immediately after error and drop socket
-            let _ = sock.write_all(&[0x88, 0x00]);
+            let _ = sock.write_all(&[0x88, 0x02, 0x03, 0xE8]);
             let _ = sock.flush();
         });
 
@@ -912,37 +1354,42 @@ mod tests {
             "en",
             &[],
             None,
+            CancelToken::new(),
             Duration::from_secs(1),
             Duration::from_secs(1),
         )
         .unwrap();
-        // Wait briefly for error+close to be read before finalize
         thread::sleep(Duration::from_millis(50));
         let err = stream.finalize().unwrap_err();
         assert!(err.contains("server_busy"), "got: {err}");
-        assert!(err.contains("queue full"), "got: {err}");
+        assert!(
+            !err.contains("INTERNAL_PEER_TEXT_DO_NOT_LOG"),
+            "peer message leaked: {err}"
+        );
         drop(stream);
         server.join().unwrap();
     }
 
     #[test]
-    fn handles_queued_ready_session_and_waits_for_final() {
+    fn handles_queued_ready_and_cancelled_terminal_event() {
+        // 1. Queued session waits past base timeout
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let _ = handshake_server(&mut sock);
-            let _ = read_client_frame(&mut sock); // start
-            send_server_text(&mut sock, r#"{"type":"ready","queued":true}"#);
+            let _ = read_client_frame(&mut sock);
+            send_server_text(&mut sock, &ready_v2("utt-q", true));
             let (op, audio) = read_client_frame(&mut sock).unwrap();
             assert_eq!(op, 0x2);
             assert_eq!(audio.len(), 320);
             let _ = read_client_frame(&mut sock); // end
-            // Simulate waiting behind another session longer than base timeout (100 ms)
-            thread::sleep(Duration::from_millis(250));
-            send_server_text(&mut sock, r#"{"type":"final","text":"Queued dictation."}"#);
+            thread::sleep(Duration::from_millis(200));
+            send_server_text(
+                &mut sock,
+                r#"{"type":"final","utterance_id":"utt-q","text":"Queued dictation."}"#,
+            );
         });
-
         let mut stream = RemoteStream::connect_with_timeouts(
             &format!("ws://127.0.0.1:{port}/v1/stream"),
             true,
@@ -950,31 +1397,27 @@ mod tests {
             "en",
             &[],
             None,
+            CancelToken::new(),
             Duration::from_secs(1),
-            Duration::from_millis(100),
+            Duration::from_millis(80),
         )
         .unwrap();
-        // Let ready(queued=true) arrive while audio streams
-        thread::sleep(Duration::from_millis(30));
         stream.feed(&vec![0.2; 160]).unwrap();
         assert_eq!(stream.finalize().unwrap(), "Queued dictation.");
         drop(stream);
         server.join().unwrap();
-    }
 
-    #[test]
-    fn cancelled_terminal_event_unblocks_finalize_cleanly() {
+        // 2. Cancelled terminal event unblocks finalize immediately
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let _ = handshake_server(&mut sock);
-            let _ = read_client_frame(&mut sock); // start
-            send_server_text(&mut sock, r#"{"type":"ready","queued":false}"#);
+            let _ = read_client_frame(&mut sock);
+            send_server_text(&mut sock, &ready_v2("utt-c", false));
             let _ = read_client_frame(&mut sock); // end
-            send_server_text(&mut sock, r#"{"type":"cancelled"}"#);
+            send_server_text(&mut sock, r#"{"type":"cancelled","utterance_id":"utt-c"}"#);
         });
-
         let mut stream = RemoteStream::connect_with_timeouts(
             &format!("ws://127.0.0.1:{port}/v1/stream"),
             true,
@@ -982,6 +1425,7 @@ mod tests {
             "en",
             &[],
             None,
+            CancelToken::new(),
             Duration::from_secs(1),
             Duration::from_secs(2),
         )
@@ -989,6 +1433,112 @@ mod tests {
         let err = stream.finalize().unwrap_err();
         assert!(err.contains("cancelled"), "got: {err}");
         drop(stream);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn abandons_on_backpressure_and_bounds_release_when_peer_stops_reading() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold_open = Arc::new(AtomicBool::new(true));
+        let hold_server = hold_open.clone();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = handshake_server(&mut sock);
+            let _ = read_client_frame(&mut sock); // start
+            send_server_text(&mut sock, &ready_v2("utt-stall", false));
+            // Stop reading completely while keeping socket open!
+            while hold_server.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let mut stream = RemoteStream::connect_with_timeouts(
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
+            true,
+            None,
+            "en",
+            &[],
+            None,
+            CancelToken::new(),
+            Duration::from_secs(1),
+            Duration::from_millis(250),
+        )
+        .unwrap();
+
+        // Feed enough chunks to either saturate TCP send buffer + bounded queue,
+        // or verify finalize stays within ONE 250ms release budget + instant drop.
+        let chunk = vec![0.1_f32; 8_000]; // 16 KiB PCM per chunk
+        let mut backpressured = false;
+        for _ in 0..256 {
+            if stream.feed(&chunk).is_err() {
+                backpressured = true;
+                break;
+            }
+        }
+        let release_started = Instant::now();
+        let err = stream.finalize().unwrap_err();
+        drop(stream);
+        let release_elapsed = release_started.elapsed();
+        assert!(!err.is_empty());
+        assert!(
+            release_elapsed < Duration::from_millis(600),
+            "release+teardown exceeded single budget ({release_elapsed:?}, backpressured={backpressured})"
+        );
+
+        hold_open.store(false, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_token_aborts_finalize_immediately_and_shuts_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold_open = Arc::new(AtomicBool::new(true));
+        let hold_server = hold_open.clone();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = handshake_server(&mut sock);
+            let _ = read_client_frame(&mut sock);
+            send_server_text(&mut sock, &ready_v2("utt-watchdog", false));
+            let _ = read_client_frame(&mut sock); // end
+            // Never send `final`
+            while hold_server.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let cancel = CancelToken::new();
+        let mut stream = RemoteStream::connect_with_timeouts(
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
+            true,
+            None,
+            "en",
+            &[],
+            None,
+            cancel.clone(),
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+
+        let cancel_trigger = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let err = stream.finalize().unwrap_err();
+        drop(stream);
+        let elapsed = started.elapsed();
+        assert!(err.contains("cancelled"), "got: {err}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "CancelToken did not interrupt finalize promptly: {elapsed:?}"
+        );
+
+        hold_open.store(false, Ordering::Release);
         server.join().unwrap();
     }
 }
