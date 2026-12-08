@@ -36,12 +36,16 @@ const READER_POLL: Duration = Duration::from_millis(50);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum wait after sending `{"type":"end"}` before falling back to local.
 const FINALIZE_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// Extra finalize budget when `ready.queued` reports another session holds the GPU.
+const QUEUED_FINALIZE_EXTRA: Duration = Duration::from_secs(5);
 /// Chunk size when streaming a pre-recorded clip (100 ms at 16 kHz).
 const CLIP_CHUNK_SAMPLES: usize = 1_600;
 
 #[derive(Default)]
 struct SharedState {
     partial: Partial,
+    last_revision: Option<u64>,
+    queued: bool,
     final_text: Option<String>,
     error: Option<String>,
     closed: bool,
@@ -59,6 +63,12 @@ struct ServerEvent {
     stable: Option<String>,
     #[serde(default)]
     tentative: Option<String>,
+    #[serde(default)]
+    revision: Option<u64>,
+    #[serde(default)]
+    queued: Option<bool>,
+    #[serde(default)]
+    code: Option<String>,
     #[serde(default)]
     message: Option<String>,
     #[serde(default)]
@@ -80,10 +90,11 @@ pub(crate) fn active() -> bool {
     crate::app_settings::remote_transcription().stream_active()
 }
 
-/// Stream finalize deadline: widens to 3 s when remote streaming is active.
+/// Stream finalize deadline: gives remote streaming (including a queued session)
+/// room to finish or emit its own timeout before the engine aborts it.
 pub(in crate::transcription) fn finish_deadline(base: Duration) -> Duration {
     if active() {
-        base.max(Duration::from_secs(3))
+        base.max(Duration::from_secs(8))
     } else {
         base
     }
@@ -201,15 +212,23 @@ impl StreamFeed for RemoteStream {
 
     fn finalize(&mut self) -> Result<String, String> {
         self.finalized = true;
-        {
+        self.check_alive()?;
+        let write_result = {
             let mut writer = self
                 .writer
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            writer.send_text(r#"{"type":"end"}"#)?;
-        }
+            writer.send_text(r#"{"type":"end"}"#)
+        };
         let (lock, condvar) = &*self.shared;
-        let deadline = Instant::now() + self.finalize_timeout;
+        if let Err(write_error) = write_result {
+            let state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(error) = state.error.clone() {
+                return Err(error);
+            }
+            return Err(write_error);
+        }
+        let started = Instant::now();
         let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
         loop {
             if let Some(text) = state.final_text.take() {
@@ -221,11 +240,16 @@ impl StreamFeed for RemoteStream {
             if state.closed {
                 return Err("remote streaming server closed before sending final text".into());
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout = if state.queued {
+                self.finalize_timeout.saturating_add(QUEUED_FINALIZE_EXTRA)
+            } else {
+                self.finalize_timeout
+            };
+            let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Err(format!(
                     "remote streaming server timed out waiting for final text after {} ms",
-                    self.finalize_timeout.as_millis()
+                    timeout.as_millis()
                 ));
             }
             let (next, _) = condvar
@@ -517,6 +541,14 @@ fn handle_server_event(
         return false;
     };
     match event.kind.as_str() {
+        "ready" => {
+            if let Some(queued) = event.queued {
+                let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                state.queued = queued;
+                condvar.notify_all();
+            }
+            false
+        }
         "partial" => {
             let stable = event.committed.or(event.stable);
             let next = if stable.is_some() || event.tentative.is_some() {
@@ -531,11 +563,22 @@ fn handle_server_event(
                 }
             };
             let next = crate::transcription::cjk_spacing::tidy_partial(next);
-            {
+            let accepted = {
                 let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
-                state.partial = next.clone();
-            }
-            if let Some(partials) = partials {
+                // Revisions may skip values; reject only strictly older revisions.
+                if let (Some(rev), Some(last)) = (event.revision, state.last_revision)
+                    && rev < last
+                {
+                    false
+                } else {
+                    if let Some(rev) = event.revision {
+                        state.last_revision = Some(rev);
+                    }
+                    state.partial = next.clone();
+                    true
+                }
+            };
+            if accepted && let Some(partials) = partials {
                 partials.publish(next);
             }
             false
@@ -547,13 +590,25 @@ fn handle_server_event(
             condvar.notify_all();
             true
         }
+        "cancelled" => {
+            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            state
+                .error
+                .get_or_insert_with(|| "remote ASR utterance was cancelled".into());
+            condvar.notify_all();
+            true
+        }
         "error" => {
-            let message = event
+            let body = event
                 .message
                 .or(event.error)
                 .unwrap_or_else(|| "remote ASR server reported an error".into());
+            let message = match event.code.as_deref().filter(|code| !code.is_empty()) {
+                Some(code) => format!("{code}: {body}"),
+                None => body,
+            };
             let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
-            state.error = Some(message);
+            state.error.get_or_insert(message);
             condvar.notify_all();
             true
         }
@@ -763,6 +818,156 @@ mod tests {
         .unwrap();
         let err = stream.finalize().unwrap_err();
         assert!(err.contains("model overloaded"));
+        drop(stream);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn tolerates_skipped_revisions_and_retraction_to_empty() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = handshake_server(&mut sock);
+            let _ = read_client_frame(&mut sock); // start
+            send_server_text(&mut sock, r#"{"type":"ready","queued":false}"#);
+            let _ = read_client_frame(&mut sock); // audio 1
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","text":"one","committed":"","tentative":"one","revision":1}"#,
+            );
+            // Skip revisions 2, 3, 4 and retract to empty, then jump to revision 9
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","text":"","committed":"","tentative":"","revision":5}"#,
+            );
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","text":"hello there","committed":"hello","tentative":" there","revision":9}"#,
+            );
+            let _ = read_client_frame(&mut sock); // end
+            send_server_text(&mut sock, r#"{"type":"final","text":"Hello there."}"#);
+        });
+
+        let mut stream = RemoteStream::connect_with_timeouts(
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
+            None,
+            "en",
+            &[],
+            None,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        stream.feed(&vec![0.1; 160]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while stream.partial().stable != "hello" && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(stream.partial().stable, "hello");
+        assert_eq!(stream.partial().tentative, " there");
+        assert_eq!(stream.finalize().unwrap(), "Hello there.");
+        drop(stream);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn preserves_server_error_event_followed_immediately_by_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = handshake_server(&mut sock);
+            let _ = read_client_frame(&mut sock); // start
+            send_server_text(
+                &mut sock,
+                r#"{"type":"error","code":"server_busy","message":"queue full"}"#,
+            );
+            // Send WebSocket Close frame immediately after error and drop socket
+            let _ = sock.write_all(&[0x88, 0x00]);
+            let _ = sock.flush();
+        });
+
+        let mut stream = RemoteStream::connect_with_timeouts(
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
+            None,
+            "en",
+            &[],
+            None,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        // Wait briefly for error+close to be read before finalize
+        thread::sleep(Duration::from_millis(50));
+        let err = stream.finalize().unwrap_err();
+        assert!(err.contains("server_busy"), "got: {err}");
+        assert!(err.contains("queue full"), "got: {err}");
+        drop(stream);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn handles_queued_ready_session_and_waits_for_final() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = handshake_server(&mut sock);
+            let _ = read_client_frame(&mut sock); // start
+            send_server_text(&mut sock, r#"{"type":"ready","queued":true}"#);
+            let (op, audio) = read_client_frame(&mut sock).unwrap();
+            assert_eq!(op, 0x2);
+            assert_eq!(audio.len(), 320);
+            let _ = read_client_frame(&mut sock); // end
+            // Simulate waiting behind another session longer than base timeout (100 ms)
+            thread::sleep(Duration::from_millis(250));
+            send_server_text(&mut sock, r#"{"type":"final","text":"Queued dictation."}"#);
+        });
+
+        let mut stream = RemoteStream::connect_with_timeouts(
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
+            None,
+            "en",
+            &[],
+            None,
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        // Let ready(queued=true) arrive while audio streams
+        thread::sleep(Duration::from_millis(30));
+        stream.feed(&vec![0.2; 160]).unwrap();
+        assert_eq!(stream.finalize().unwrap(), "Queued dictation.");
+        drop(stream);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_terminal_event_unblocks_finalize_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = handshake_server(&mut sock);
+            let _ = read_client_frame(&mut sock); // start
+            send_server_text(&mut sock, r#"{"type":"ready","queued":false}"#);
+            let _ = read_client_frame(&mut sock); // end
+            send_server_text(&mut sock, r#"{"type":"cancelled"}"#);
+        });
+
+        let mut stream = RemoteStream::connect_with_timeouts(
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
+            None,
+            "en",
+            &[],
+            None,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let err = stream.finalize().unwrap_err();
+        assert!(err.contains("cancelled"), "got: {err}");
         drop(stream);
         server.join().unwrap();
     }
