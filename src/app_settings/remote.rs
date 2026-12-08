@@ -2,12 +2,20 @@
 //! OpenAI-compatible HTTP) and remote chat cleanup (OpenAI-compatible and
 //! Superwhisper S1-mini).
 
-use std::path::PathBuf;
+use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 static REMOTE_TRANSCRIPTION: OnceLock<RwLock<RemoteTranscriptionSettings>> = OnceLock::new();
+
+/// Maximum size allowed for a bearer token file on disk.
+pub(crate) const MAX_TOKEN_FILE_BYTES: u64 = 4096;
 
 /// How remote speech-to-text talks to the configured server.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -38,24 +46,50 @@ impl RemoteTranscriptionMode {
 
 /// Optional remote speech-to-text configuration; off by default so Hex stays
 /// local-only unless configured.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct RemoteTranscriptionSettings {
     pub enabled: bool,
     pub mode: RemoteTranscriptionMode,
-    /// WebSocket URL for `stream` mode (e.g. `ws://localhost:8096`).
+    /// WebSocket URL for `stream` mode (e.g. `ws://100.64.204.3:8096/v1/stream`).
     pub stream_url: Option<String>,
-    /// OpenAI-compatible API base URL for `openai` mode (e.g. `http://localhost:8094/v1`).
+    /// OpenAI-compatible API base URL for `openai` mode (e.g. `http://100.64.204.3:8094/v1`).
     pub base_url: Option<String>,
     /// Model name sent as multipart `model` in `openai` mode.
     pub model: Option<String>,
-    /// Optional bearer token. Never logged.
+    /// Optional inline bearer token. Write-only in UI/CLI; redacted from Debug; prefer `api_key_file`.
     pub api_key: Option<String>,
-    /// Optional path to a file containing the bearer token (trimmed).
+    /// Optional path to a small regular file containing the bearer token (trimmed).
     pub api_key_file: Option<PathBuf>,
-    /// Send Hex's vocabulary terms (opening config in `stream` mode; `prompt`
-    /// form field in `openai` mode).
+    /// Explicitly allow plaintext `ws://` / `http://` endpoints restricted to
+    /// loopback or Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`); off by default.
+    pub allow_plaintext: bool,
+    /// Send Hex's vocabulary terms (opening config in `stream` mode; `vocabulary`
+    /// and `prompt` form fields in `openai` mode).
     pub send_vocabulary: bool,
+}
+
+impl fmt::Debug for RemoteTranscriptionSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteTranscriptionSettings")
+            .field("enabled", &self.enabled)
+            .field("mode", &self.mode)
+            .field("stream_url", &self.stream_url)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field(
+                "api_key",
+                &self
+                    .api_key
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(|_| "<redacted>"),
+            )
+            .field("api_key_file", &self.api_key_file)
+            .field("allow_plaintext", &self.allow_plaintext)
+            .field("send_vocabulary", &self.send_vocabulary)
+            .finish()
+    }
 }
 
 impl Default for RemoteTranscriptionSettings {
@@ -68,6 +102,7 @@ impl Default for RemoteTranscriptionSettings {
             model: None,
             api_key: None,
             api_key_file: None,
+            allow_plaintext: false,
             send_vocabulary: true,
         }
     }
@@ -98,9 +133,10 @@ impl RemoteTranscriptionSettings {
                 .is_some_and(|model| !model.trim().is_empty())
     }
 
-    /// Resolves the optional bearer token from `api_key`, falling back to the
-    /// trimmed contents of `api_key_file`. Never logs token contents.
-    pub fn bearer_token(&self) -> Option<String> {
+    /// Resolves and validates the optional bearer token from `api_key` or
+    /// `api_key_file`. Fails closed if a configured token or file is invalid or
+    /// unreadable. Never logs token contents.
+    pub fn resolve_bearer_token(&self) -> Result<Option<String>, String> {
         resolve_bearer_token(self.api_key.as_deref(), self.api_key_file.as_deref())
     }
 }
@@ -221,49 +257,245 @@ impl S1Context {
 
 /// Settings for OpenAI-compatible and S1-mini remote cleanup endpoints on one
 /// dictation mode.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct RemoteCleanupSettings {
-    /// Base URL for OpenAI-compatible chat completions (e.g. `http://localhost:8093/v1`).
+    /// Base URL for OpenAI-compatible chat completions (e.g. `http://100.64.204.3:8093/v1`).
     pub base_url: Option<String>,
     /// Model identifier; for `s1_mini`, defaults to `"s1-mini"` when unset.
     pub model: Option<String>,
-    /// Optional bearer token. Never logged.
+    /// Optional inline bearer token. Write-only in UI/CLI; redacted from Debug; prefer `api_key_file`.
     pub api_key: Option<String>,
-    /// Optional path to a file containing the bearer token (trimmed).
+    /// Optional path to a small regular file containing the bearer token (trimmed).
     pub api_key_file: Option<PathBuf>,
+    /// Explicitly allow plaintext `http://` endpoints restricted to loopback or
+    /// Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`); off by default.
+    pub allow_plaintext: bool,
     pub s1_styling: S1Styling,
     pub s1_structure: S1Structure,
     pub s1_context: S1Context,
 }
 
+impl fmt::Debug for RemoteCleanupSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteCleanupSettings")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field(
+                "api_key",
+                &self
+                    .api_key
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(|_| "<redacted>"),
+            )
+            .field("api_key_file", &self.api_key_file)
+            .field("allow_plaintext", &self.allow_plaintext)
+            .field("s1_styling", &self.s1_styling)
+            .field("s1_structure", &self.s1_structure)
+            .field("s1_context", &self.s1_context)
+            .finish()
+    }
+}
+
 impl RemoteCleanupSettings {
-    /// Resolves the optional bearer token from `api_key`, falling back to
-    /// `api_key_file`. Never logs token contents.
-    pub fn bearer_token(&self) -> Option<String> {
+    /// Resolves and validates the optional bearer token from `api_key` or
+    /// `api_key_file`. Fails closed if a configured token or file is invalid or
+    /// unreadable. Never logs token contents.
+    pub fn resolve_bearer_token(&self) -> Result<Option<String>, String> {
         resolve_bearer_token(self.api_key.as_deref(), self.api_key_file.as_deref())
     }
 }
 
-/// Resolves a bearer token from an inline value or a trimmed file on disk.
+/// Validates a bearer token for safe use in an HTTP `Authorization: Bearer` header.
+/// Allows only non-empty visible ASCII (`0x21..=0x7E`), rejecting CR/LF/CTL/whitespace.
+pub(crate) fn validate_bearer_token(token: &str) -> Result<&str, String> {
+    if token.is_empty() {
+        return Err("bearer token is empty".into());
+    }
+    if !token.bytes().all(|byte| (0x21..=0x7E).contains(&byte)) {
+        return Err("bearer token contains invalid header characters".into());
+    }
+    Ok(token)
+}
+
+/// Resolves and validates a bearer token from an inline value or a small regular
+/// file on disk. Fails closed whenever a configured token or file cannot be read
+/// or contains invalid header bytes.
 pub(crate) fn resolve_bearer_token(
     inline: Option<&str>,
-    file: Option<&std::path::Path>,
-) -> Option<String> {
-    if let Some(token) = inline.map(str::trim).filter(|token| !token.is_empty()) {
-        return Some(token.to_owned());
-    }
-    let path = file?;
-    match std::fs::read_to_string(path) {
-        Ok(contents) => {
-            let trimmed = contents.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-        Err(error) => {
-            tracing::warn!(%error, path = %path.display(), "could not read bearer token file");
-            None
+    file: Option<&Path>,
+) -> Result<Option<String>, String> {
+    if let Some(raw) = inline {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(validate_bearer_token(trimmed)?.to_owned()));
         }
     }
+    let Some(path) = file else {
+        return Ok(None);
+    };
+    let meta = std::fs::metadata(path)
+        .map_err(|_| "bearer token file could not be inspected".to_owned())?;
+    if !meta.is_file() {
+        return Err("bearer token path is not a regular file".into());
+    }
+    if meta.len() > MAX_TOKEN_FILE_BYTES {
+        return Err(format!(
+            "bearer token file exceeds {MAX_TOKEN_FILE_BYTES} bytes"
+        ));
+    }
+    let handle =
+        File::open(path).map_err(|_| "bearer token file could not be opened".to_owned())?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_TOKEN_FILE_BYTES as usize));
+    handle
+        .take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "bearer token file could not be read".to_owned())?;
+    if bytes.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        return Err(format!(
+            "bearer token file exceeds {MAX_TOKEN_FILE_BYTES} bytes"
+        ));
+    }
+    let contents =
+        String::from_utf8(bytes).map_err(|_| "bearer token file is not valid UTF-8".to_owned())?;
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        return Err("bearer token file is empty".into());
+    }
+    Ok(Some(validate_bearer_token(trimmed)?.to_owned()))
+}
+
+/// Whether `ip` is permitted for plaintext (`ws://` or `http://`) remote endpoints:
+/// loopback (`127.0.0.0/8`, `::1`) or Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`).
+pub(crate) fn is_plaintext_allowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            let seg = v6.segments();
+            if seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0 {
+                return true;
+            }
+            v6.to_ipv4_mapped()
+                .is_some_and(|v4| is_plaintext_allowed_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Validates a remote HTTP endpoint URL against the plaintext policy.
+pub(crate) fn validate_remote_http_url(
+    raw_url: &str,
+    allow_plaintext: bool,
+) -> Result<Url, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err("remote URL contains invalid header characters".into());
+    }
+    let url = Url::parse(trimmed).map_err(|_| "invalid remote endpoint URL".to_owned())?;
+    if url.host_str().is_none() {
+        return Err("remote endpoint URL is missing a host".into());
+    }
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" => {
+            if !allow_plaintext {
+                return Err(
+                    "plaintext http:// requires allow_plaintext=true (Tailscale or loopback only)"
+                        .into(),
+                );
+            }
+            Ok(url)
+        }
+        _ => Err("unsupported remote endpoint URL scheme".into()),
+    }
+}
+
+/// Validates a remote WebSocket URL against the plaintext policy.
+pub(crate) fn validate_ws_url(raw_url: &str, allow_plaintext: bool) -> Result<Url, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err("WebSocket URL contains invalid header characters".into());
+    }
+    let url = Url::parse(trimmed).map_err(|_| "invalid WebSocket URL".to_owned())?;
+    if url.host_str().is_none() {
+        return Err("WebSocket URL is missing a host".into());
+    }
+    match url.scheme() {
+        "ws" => {
+            if !allow_plaintext {
+                return Err(
+                    "plaintext ws:// requires allow_plaintext=true (Tailscale or loopback only)"
+                        .into(),
+                );
+            }
+            Ok(url)
+        }
+        "wss" => Err("wss:// is not supported yet; use ws:// over Tailscale or localhost".into()),
+        _ => Err("unsupported WebSocket scheme".into()),
+    }
+}
+
+/// DNS resolver for remote HTTP endpoints: allows `https://` to any resolved
+/// address, and allows `http://` ONLY when `allow_plaintext` is true AND every
+/// resolved address is loopback or Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`).
+#[derive(Debug)]
+pub(crate) struct RemoteHttpResolver {
+    pub(crate) allow_plaintext: bool,
+}
+
+impl ureq::unversioned::resolver::Resolver for RemoteHttpResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let is_http = uri
+            .scheme_str()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http"));
+        if is_http && !self.allow_plaintext {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "plaintext http:// requires allow_plaintext=true",
+            )));
+        }
+        let resolved = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
+        if is_http
+            && !resolved
+                .iter()
+                .all(|addr| is_plaintext_allowed_ip(addr.ip()))
+        {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "plaintext http:// is only allowed to Tailscale (100.64.0.0/10) or loopback",
+            )));
+        }
+        Ok(resolved)
+    }
+}
+
+/// Builds a `ureq::Agent` for remote HTTP endpoints through `crate::net`,
+/// enforcing the plaintext Tailscale/loopback resolver policy on every connect
+/// and redirect.
+pub(crate) fn remote_http_agent(
+    url: &str,
+    allow_plaintext: bool,
+    configure: impl FnOnce(crate::net::Config) -> crate::net::Config,
+) -> ureq::Agent {
+    let is_https = Url::parse(url)
+        .ok()
+        .is_some_and(|parsed| parsed.scheme().eq_ignore_ascii_case("https"));
+    crate::net::agent_with_resolver(
+        if is_https { Some(url) } else { None },
+        RemoteHttpResolver { allow_plaintext },
+        configure,
+    )
 }
 
 /// Current runtime remote transcription settings.
@@ -285,24 +517,53 @@ pub(crate) fn apply_remote_transcription(settings: &RemoteTranscriptionSettings)
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
     use super::*;
 
     #[test]
     fn defaults_keep_remote_stt_off_and_s1_defaults_exact() {
         let stt = RemoteTranscriptionSettings::default();
         assert!(!stt.enabled);
+        assert!(!stt.allow_plaintext);
         assert_eq!(stt.mode, RemoteTranscriptionMode::Stream);
         assert!(stt.send_vocabulary);
         assert!(!stt.stream_active());
         assert!(!stt.openai_active());
 
         let cleanup = RemoteCleanupSettings::default();
+        assert!(!cleanup.allow_plaintext);
         assert_eq!(cleanup.s1_styling, S1Styling::SemiFormal);
         assert_eq!(cleanup.s1_styling.control_value(), "semi-formal");
         assert_eq!(cleanup.s1_structure, S1Structure::Prose);
         assert_eq!(cleanup.s1_structure.control_value(), "prose");
         assert_eq!(cleanup.s1_context, S1Context::General);
         assert_eq!(cleanup.s1_context.control_value(), "general");
+    }
+
+    #[test]
+    fn debug_redacts_inline_api_keys() {
+        let stt = RemoteTranscriptionSettings {
+            api_key: Some("super-secret-stt-key".into()),
+            ..Default::default()
+        };
+        let stt_dbg = format!("{stt:?}");
+        assert!(
+            !stt_dbg.contains("super-secret-stt-key"),
+            "leaked: {stt_dbg}"
+        );
+        assert!(stt_dbg.contains("<redacted>"));
+
+        let cleanup = RemoteCleanupSettings {
+            api_key: Some("super-secret-cleanup-key".into()),
+            ..Default::default()
+        };
+        let cleanup_dbg = format!("{cleanup:?}");
+        assert!(
+            !cleanup_dbg.contains("super-secret-cleanup-key"),
+            "leaked: {cleanup_dbg}"
+        );
+        assert!(cleanup_dbg.contains("<redacted>"));
     }
 
     #[test]
@@ -313,18 +574,96 @@ mod tests {
         std::fs::write(&path, "  file-secret\n").unwrap();
 
         assert_eq!(
-            resolve_bearer_token(Some("  inline-secret "), Some(&path)).as_deref(),
+            resolve_bearer_token(Some("  inline-secret "), Some(&path))
+                .unwrap()
+                .as_deref(),
             Some("inline-secret")
         );
         assert_eq!(
-            resolve_bearer_token(Some("   "), Some(&path)).as_deref(),
+            resolve_bearer_token(Some("   "), Some(&path))
+                .unwrap()
+                .as_deref(),
             Some("file-secret")
         );
         assert_eq!(
-            resolve_bearer_token(None, Some(&path)).as_deref(),
+            resolve_bearer_token(None, Some(&path)).unwrap().as_deref(),
             Some("file-secret")
         );
+        assert_eq!(resolve_bearer_token(None, None).unwrap(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bearer_token_fails_closed_on_missing_oversized_nonregular_or_header_injection() {
+        let dir = std::env::temp_dir().join(format!("hex-remote-token-err-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Missing file fails closed
+        let missing = dir.join("does-not-exist");
+        assert!(resolve_bearer_token(None, Some(&missing)).is_err());
+
+        // Directory (non-regular file) fails closed
+        assert!(resolve_bearer_token(None, Some(&dir)).is_err());
+
+        // Oversized file fails closed
+        let big = dir.join("big");
+        std::fs::write(&big, vec![b'a'; (MAX_TOKEN_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(resolve_bearer_token(None, Some(&big)).is_err());
+
+        // Empty file fails closed
+        let empty = dir.join("empty");
+        std::fs::write(&empty, "  \n ").unwrap();
+        assert!(resolve_bearer_token(None, Some(&empty)).is_err());
+
+        // Header injection (CR/LF/space/control) fails closed
+        assert!(resolve_bearer_token(Some("tok\r\nX-Evil: 1"), None).is_err());
+        assert!(resolve_bearer_token(Some("tok\nbar"), None).is_err());
+        assert!(resolve_bearer_token(Some("tok with space"), None).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_policy_requires_opt_in_and_scopes_to_tailscale_or_loopback() {
+        assert!(validate_ws_url("ws://127.0.0.1:8096/v1/stream", false).is_err());
+        assert!(validate_ws_url("ws://127.0.0.1:8096/v1/stream", true).is_ok());
+        assert!(validate_remote_http_url("http://100.64.204.3:8094/v1", false).is_err());
+        assert!(validate_remote_http_url("http://100.64.204.3:8094/v1", true).is_ok());
+        assert!(validate_remote_http_url("https://api.example.com/v1", false).is_ok());
+
+        // Loopback
+        assert!(is_plaintext_allowed_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_plaintext_allowed_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        // Tailscale 100.64.0.0/10
+        assert!(is_plaintext_allowed_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 64, 0, 1
+        ))));
+        assert!(is_plaintext_allowed_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 91, 226, 87
+        ))));
+        assert!(is_plaintext_allowed_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 127, 255, 254
+        ))));
+        // Tailscale IPv6 ULA
+        assert!(is_plaintext_allowed_ip(IpAddr::V6(
+            "fd7a:115c:a1e0::1".parse().unwrap()
+        )));
+        // Rejected: public, RFC1918 LAN, adjacent 100.x ranges
+        assert!(!is_plaintext_allowed_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 63, 255, 255
+        ))));
+        assert!(!is_plaintext_allowed_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 128, 0, 1
+        ))));
+        assert!(!is_plaintext_allowed_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 1, 10
+        ))));
+        assert!(!is_plaintext_allowed_ip(IpAddr::V4(Ipv4Addr::new(
+            10, 0, 0, 5
+        ))));
+        assert!(!is_plaintext_allowed_ip(IpAddr::V4(Ipv4Addr::new(
+            8, 8, 8, 8
+        ))));
     }
 }

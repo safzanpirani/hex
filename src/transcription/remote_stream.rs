@@ -129,9 +129,10 @@ impl RemoteStream {
             .map(str::trim)
             .filter(|url| !url.is_empty())
             .ok_or_else(|| "remote streaming URL is not configured".to_owned())?;
-        let token = settings.bearer_token();
+        let token = settings.resolve_bearer_token()?;
         Self::connect_with_timeouts(
             url,
+            settings.allow_plaintext,
             token.as_deref(),
             language,
             if settings.send_vocabulary {
@@ -145,8 +146,10 @@ impl RemoteStream {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn connect_with_timeouts(
         url: &str,
+        allow_plaintext: bool,
         bearer_token: Option<&str>,
         language: &str,
         vocabulary: &[String],
@@ -154,8 +157,13 @@ impl RemoteStream {
         connect_timeout: Duration,
         finalize_timeout: Duration,
     ) -> Result<Self, String> {
-        let (mut writer, reader) =
-            ws_client::connect(url, bearer_token, connect_timeout, WRITE_TIMEOUT)?;
+        let (mut writer, reader) = ws_client::connect(
+            url,
+            allow_plaintext,
+            bearer_token,
+            connect_timeout,
+            WRITE_TIMEOUT,
+        )?;
 
         let start = build_start_message(language, vocabulary);
         writer.send_text(&start)?;
@@ -303,11 +311,12 @@ pub(crate) fn transcribe_clip(
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .ok_or_else(|| "remote streaming URL is not configured".to_owned())?;
-    let token = settings.bearer_token();
+    let token = settings.resolve_bearer_token()?;
     let audio_ms = (samples.len() as u64 * 1_000) / 16_000;
     let clip_timeout = Duration::from_secs(5) + Duration::from_millis(audio_ms / 2);
     let mut stream = RemoteStream::connect_with_timeouts(
         url,
+        settings.allow_plaintext,
         token.as_deref(),
         language,
         if settings.send_vocabulary {
@@ -747,6 +756,7 @@ mod tests {
         let partials = Partials::default();
         let mut stream = RemoteStream::connect_with_timeouts(
             &format!("ws://127.0.0.1:{port}/ws"),
+            true,
             Some("secret-tok"),
             "en",
             &["Parakeet".into(), "Hex".into()],
@@ -779,6 +789,7 @@ mod tests {
 
         let err = RemoteStream::connect_with_timeouts(
             &format!("ws://127.0.0.1:{port}"),
+            true,
             None,
             "en",
             &[],
@@ -808,6 +819,7 @@ mod tests {
 
         let mut stream = RemoteStream::connect_with_timeouts(
             &format!("ws://127.0.0.1:{port}"),
+            true,
             None,
             "en",
             &[],
@@ -851,6 +863,7 @@ mod tests {
 
         let mut stream = RemoteStream::connect_with_timeouts(
             &format!("ws://127.0.0.1:{port}/v1/stream"),
+            true,
             None,
             "en",
             &[],
@@ -890,6 +903,7 @@ mod tests {
 
         let mut stream = RemoteStream::connect_with_timeouts(
             &format!("ws://127.0.0.1:{port}/v1/stream"),
+            true,
             None,
             "en",
             &[],
@@ -927,6 +941,7 @@ mod tests {
 
         let mut stream = RemoteStream::connect_with_timeouts(
             &format!("ws://127.0.0.1:{port}/v1/stream"),
+            true,
             None,
             "en",
             &[],
@@ -958,6 +973,7 @@ mod tests {
 
         let mut stream = RemoteStream::connect_with_timeouts(
             &format!("ws://127.0.0.1:{port}/v1/stream"),
+            true,
             None,
             "en",
             &[],

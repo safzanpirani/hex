@@ -146,7 +146,8 @@ pub(crate) fn transcribe_samples(
     let wav = crate::transcription::pieces::wav_bytes(samples)
         .map_err(|error| format!("could not encode WAV for remote transcription: {error:?}"))?;
     let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
-    let token = settings.bearer_token();
+    crate::app_settings::validate_remote_http_url(&url, settings.allow_plaintext)?;
+    let token = settings.resolve_bearer_token()?;
     let timeout = timeout_for_audio(audio_ms);
     let lang = Some(language.trim()).filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"));
     let prompt = settings
@@ -156,16 +157,34 @@ pub(crate) fn transcribe_samples(
         .map(str::trim)
         .filter(|prompt| !prompt.is_empty());
 
-    match post_transcription(&url, token.as_deref(), model, lang, prompt, &wav, timeout) {
+    match post_transcription(
+        &url,
+        settings.allow_plaintext,
+        token.as_deref(),
+        model,
+        lang,
+        prompt,
+        &wav,
+        timeout,
+    ) {
         Ok(text) => Ok(tidy_text(&text)),
         Err(PostError::Rejected { status }) if prompt.is_some() && matches!(status, 400 | 422) => {
             tracing::info!(
                 status,
                 "remote transcription server rejected vocabulary prompt; retrying without prompt"
             );
-            post_transcription(&url, token.as_deref(), model, lang, None, &wav, timeout)
-                .map(|text| tidy_text(&text))
-                .map_err(PostError::into_message)
+            post_transcription(
+                &url,
+                settings.allow_plaintext,
+                token.as_deref(),
+                model,
+                lang,
+                None,
+                &wav,
+                timeout,
+            )
+            .map(|text| tidy_text(&text))
+            .map_err(PostError::into_message)
         }
         Err(error) => Err(error.into_message()),
     }
@@ -185,8 +204,10 @@ impl PostError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn post_transcription(
     url: &str,
+    allow_plaintext: bool,
     bearer_token: Option<&str>,
     model: &str,
     language: Option<&str>,
@@ -198,7 +219,7 @@ fn post_transcription(
     let body = build_multipart(boundary, model, language, prompt, wav);
     let content_type = format!("multipart/form-data; boundary={boundary}");
 
-    let agent = crate::net::agent(url, |config| {
+    let agent = crate::app_settings::remote_http_agent(url, allow_plaintext, |config| {
         config
             .timeout_connect(Some(timeout.min(Duration::from_secs(3))))
             .timeout_global(Some(timeout))
@@ -362,6 +383,7 @@ mod tests {
             base_url: Some(format!("http://127.0.0.1:{port}/v1")),
             model: Some("fluid-speech-pro".into()),
             api_key: Some("my-token".into()),
+            allow_plaintext: true,
             send_vocabulary: true,
             ..Default::default()
         };

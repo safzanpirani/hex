@@ -44,6 +44,8 @@ pub(super) struct Key {
     pub(super) kind: Kind,
     /// `none` clears it.
     pub(super) optional: bool,
+    /// Write-only secret: masked in `list` and `get`.
+    pub(super) secret: bool,
     /// Why it can't be set here, if it can't.
     pub(super) read_only: Option<&'static str>,
     pub(super) about: &'static str,
@@ -54,6 +56,7 @@ const fn key(key: &'static str, kind: Kind, about: &'static str) -> Key {
         key,
         kind,
         optional: false,
+        secret: false,
         read_only: None,
         about,
     }
@@ -64,6 +67,18 @@ const fn optional(key: &'static str, kind: Kind, about: &'static str) -> Key {
         key,
         kind,
         optional: true,
+        secret: false,
+        read_only: None,
+        about,
+    }
+}
+
+const fn secret_optional(key: &'static str, kind: Kind, about: &'static str) -> Key {
+    Key {
+        key,
+        kind,
+        optional: true,
+        secret: true,
         read_only: None,
         about,
     }
@@ -74,6 +89,7 @@ const fn read_only(key: &'static str, kind: Kind, about: &'static str, why: &'st
         key,
         kind,
         optional: false,
+        secret: false,
         read_only: Some(why),
         about,
     }
@@ -343,15 +359,20 @@ pub(super) const KEYS: &[Key] = &[
         Kind::Text,
         "Model name sent to the remote OpenAI-compatible speech-to-text endpoint",
     ),
-    optional(
+    secret_optional(
         "remote_transcription.api_key",
         Kind::Text,
-        "Optional bearer key for the remote speech-to-text endpoint",
+        "Optional write-only bearer key for remote speech-to-text (masked in listings; prefer remote_transcription.api_key_file)",
     ),
     optional(
         "remote_transcription.api_key_file",
         Kind::Path,
-        "Optional path to a file containing the bearer token for remote speech-to-text",
+        "Recommended path to a small regular file containing the bearer token for remote speech-to-text",
+    ),
+    key(
+        "remote_transcription.allow_plaintext",
+        Kind::Bool,
+        "Allow plaintext ws:// or http:// remote speech-to-text endpoints on Tailscale (100.64.0.0/10) or loopback only; off by default",
     ),
     key(
         "remote_transcription.send_vocabulary",
@@ -430,15 +451,20 @@ pub(super) const KEYS: &[Key] = &[
         Kind::Text,
         "Model name for Global mode's remote cleanup endpoint (defaults to s1-mini for s1_mini provider)",
     ),
-    optional(
+    secret_optional(
         "dictation_processing.default_mode.post_processing.remote.api_key",
         Kind::Text,
-        "Optional bearer key for Global mode's remote cleanup endpoint",
+        "Optional write-only bearer key for Global mode's remote cleanup endpoint (masked in listings; prefer api_key_file)",
     ),
     optional(
         "dictation_processing.default_mode.post_processing.remote.api_key_file",
         Kind::Path,
-        "Optional path to a file containing the bearer token for Global mode's remote cleanup",
+        "Recommended path to a small regular file containing the bearer token for Global mode's remote cleanup",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.remote.allow_plaintext",
+        Kind::Bool,
+        "Allow plaintext http:// remote cleanup endpoints on Tailscale (100.64.0.0/10) or loopback only; off by default",
     ),
     key(
         "dictation_processing.default_mode.post_processing.remote.s1_styling",

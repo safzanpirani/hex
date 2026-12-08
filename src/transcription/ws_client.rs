@@ -5,8 +5,6 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use url::Url;
-
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
@@ -34,30 +32,35 @@ pub(crate) struct WsReader {
 /// the socket into independent writer and reader halves.
 pub(crate) fn connect(
     raw_url: &str,
+    allow_plaintext: bool,
     bearer_token: Option<&str>,
     connect_timeout: Duration,
     io_timeout: Duration,
 ) -> Result<(WsWriter, WsReader), String> {
-    let url =
-        Url::parse(raw_url.trim()).map_err(|error| format!("invalid WebSocket URL: {error}"))?;
-    match url.scheme() {
-        "ws" => {}
-        "wss" => {
-            return Err(
-                "wss:// is not supported yet; use ws:// over Tailscale or localhost".into(),
-            );
-        }
-        scheme => return Err(format!("unsupported WebSocket scheme `{scheme}`")),
+    let url = crate::app_settings::validate_ws_url(raw_url, allow_plaintext)?;
+    if let Some(token) = bearer_token {
+        crate::app_settings::validate_bearer_token(token)?;
     }
     let host = url
         .host_str()
         .ok_or_else(|| "WebSocket URL is missing a host".to_owned())?;
     let port = url.port_or_known_default().unwrap_or(80);
-    let addr = format!("{host}:{port}")
+    let addrs: Vec<_> = format!("{host}:{port}")
         .to_socket_addrs()
-        .map_err(|error| format!("could not resolve {host}:{port}: {error}"))?
-        .next()
-        .ok_or_else(|| format!("no address resolved for {host}:{port}"))?;
+        .map_err(|_| "could not resolve WebSocket host".to_owned())?
+        .collect();
+    if addrs.is_empty() {
+        return Err("no address resolved for WebSocket host".into());
+    }
+    if !addrs
+        .iter()
+        .all(|addr| crate::app_settings::is_plaintext_allowed_ip(addr.ip()))
+    {
+        return Err(
+            "plaintext ws:// is only allowed to Tailscale (100.64.0.0/10) or loopback".into(),
+        );
+    }
+    let addr = addrs[0];
 
     let mut stream = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|error| format!("could not connect to {host}:{port}: {error}"))?;
@@ -465,6 +468,7 @@ mod tests {
     fn rejects_unsupported_schemes() {
         let err = connect(
             "https://127.0.0.1:8096",
+            true,
             None,
             Duration::from_millis(100),
             Duration::from_millis(100),

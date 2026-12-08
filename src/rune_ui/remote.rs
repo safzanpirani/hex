@@ -4,11 +4,12 @@
 
 use std::path::PathBuf;
 
-use rune::{El, TextEdit, col, text};
+use rune::{El, TextEdit, col, row, text};
 use rune_kit::{TextArea, TextInput};
 
 use super::controls::{
-    CardRow, Choice, DESCRIPTION, METRICS, Paint, section, select_sized, setting_row, toggle_row,
+    CardRow, Choice, DESCRIPTION, METRICS, Paint, quiet_button, section, select_sized, setting_row,
+    toggle_row,
 };
 use super::settings::toggle_menu;
 use super::{Menu, Ui};
@@ -58,12 +59,13 @@ impl RemoteEditor {
         self.stt_stream_url = TextEdit::new(opt_str(&stt.stream_url));
         self.stt_base_url = TextEdit::new(opt_str(&stt.base_url));
         self.stt_model = TextEdit::new(opt_str(&stt.model));
-        self.stt_api_key = TextEdit::new(opt_str(&stt.api_key));
+        // Inline API keys are write-only in the UI and never prefilled.
+        self.stt_api_key = TextEdit::new(String::new());
         self.stt_api_key_file = TextEdit::new(opt_path(&stt.api_key_file));
 
         self.cleanup_base_url = TextEdit::new(opt_str(&pp.remote.base_url));
         self.cleanup_model = TextEdit::new(opt_str(&pp.remote.model));
-        self.cleanup_api_key = TextEdit::new(opt_str(&pp.remote.api_key));
+        self.cleanup_api_key = TextEdit::new(String::new());
         self.cleanup_api_key_file = TextEdit::new(opt_path(&pp.remote.api_key_file));
         self.cleanup_prompt = TextEdit::new(pp.prompt.clone());
         self.cleanup_deadline = TextEdit::new(pp.deadline_seconds.to_string());
@@ -83,8 +85,8 @@ impl RemoteEditor {
         if self.stt_model.text != opt_str(&self.base_stt.model) {
             stt.model = trimmed_opt(&self.stt_model.text);
         }
-        if self.stt_api_key.text != opt_str(&self.base_stt.api_key) {
-            stt.api_key = trimmed_opt(&self.stt_api_key.text);
+        if let Some(replacement) = trimmed_opt(&self.stt_api_key.text) {
+            stt.api_key = Some(replacement);
         }
         if self.stt_api_key_file.text != opt_path(&self.base_stt.api_key_file) {
             stt.api_key_file = trimmed_path(&self.stt_api_key_file.text);
@@ -97,8 +99,8 @@ impl RemoteEditor {
         if self.cleanup_model.text != opt_str(&self.base_cleanup.model) {
             pp.remote.model = trimmed_opt(&self.cleanup_model.text);
         }
-        if self.cleanup_api_key.text != opt_str(&self.base_cleanup.api_key) {
-            pp.remote.api_key = trimmed_opt(&self.cleanup_api_key.text);
+        if let Some(replacement) = trimmed_opt(&self.cleanup_api_key.text) {
+            pp.remote.api_key = Some(replacement);
         }
         if self.cleanup_api_key_file.text != opt_path(&self.base_cleanup.api_key_file) {
             pp.remote.api_key_file = trimmed_path(&self.cleanup_api_key_file.text);
@@ -146,12 +148,9 @@ impl RemoteEditor {
             &opt_str(&stt.model),
             keep_drafts,
         );
-        rebase_field(
-            &mut self.stt_api_key,
-            &opt_str(&self.base_stt.api_key),
-            &opt_str(&stt.api_key),
-            keep_drafts,
-        );
+        if !keep_drafts && !self.stt_api_key.text.is_empty() {
+            self.stt_api_key = TextEdit::new(String::new());
+        }
         rebase_field(
             &mut self.stt_api_key_file,
             &opt_path(&self.base_stt.api_key_file),
@@ -170,12 +169,9 @@ impl RemoteEditor {
             &opt_str(&pp.remote.model),
             keep_drafts,
         );
-        rebase_field(
-            &mut self.cleanup_api_key,
-            &opt_str(&self.base_cleanup.api_key),
-            &opt_str(&pp.remote.api_key),
-            keep_drafts,
-        );
+        if !keep_drafts && !self.cleanup_api_key.text.is_empty() {
+            self.cleanup_api_key = TextEdit::new(String::new());
+        }
         rebase_field(
             &mut self.cleanup_api_key_file,
             &opt_path(&self.base_cleanup.api_key_file),
@@ -222,6 +218,47 @@ fn opt_path(value: &Option<PathBuf>) -> String {
 fn trimmed_opt(value: &str) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn secret_input_control(
+    p: Paint,
+    edit: &TextEdit,
+    has_saved: bool,
+    input_key: &'static str,
+    input_label: &str,
+    on_edit: fn(&mut Ui) -> &mut TextEdit,
+    clear_key: &'static str,
+    clear_label: &str,
+    on_clear: fn(&mut Ui),
+) -> El {
+    let placeholder = if has_saved {
+        tr("Configured (type to replace)")
+    } else {
+        tr("Optional")
+    };
+    let field = TextInput::new(edit)
+        .label(input_label)
+        .placeholder(placeholder)
+        .width(Some(if has_saved {
+            FIELD_WIDTH - 64.0
+        } else {
+            FIELD_WIDTH
+        }))
+        .on_edit(on_edit)
+        .build(p.k)
+        .key(input_key);
+    if has_saved {
+        row().gap(6.0).center().child(field).child(quiet_button(
+            p,
+            clear_key,
+            tr("Clear"),
+            clear_label,
+            on_clear,
+        ))
+    } else {
+        field
+    }
 }
 
 fn trimmed_path(value: &str) -> Option<PathBuf> {
@@ -349,25 +386,9 @@ pub(super) fn stt_section(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
         rows.push(
             setting_row(
                 p,
-                "remote-stt-api-key-row",
-                tr("Bearer key"),
-                Some(tr("Optional inline API key")),
-                TextInput::new(&ui.remote.stt_api_key)
-                    .label(tr("Remote speech-to-text bearer key"))
-                    .placeholder(tr("Optional"))
-                    .width(Some(FIELD_WIDTH))
-                    .on_edit(|ui: &mut Ui| &mut ui.remote.stt_api_key)
-                    .build(p.k)
-                    .key("remote-stt-api-key"),
-            )
-            .into(),
-        );
-        rows.push(
-            setting_row(
-                p,
                 "remote-stt-api-key-file-row",
                 tr("Bearer key file"),
-                Some(tr("Optional path to a token file")),
+                Some(tr("Recommended: path to a small regular token file")),
                 TextInput::new(&ui.remote.stt_api_key_file)
                     .label(tr("Remote speech-to-text bearer key file"))
                     .placeholder("~/.config/service/token")
@@ -375,6 +396,47 @@ pub(super) fn stt_section(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
                     .on_edit(|ui: &mut Ui| &mut ui.remote.stt_api_key_file)
                     .build(p.k)
                     .key("remote-stt-api-key-file"),
+            )
+            .into(),
+        );
+        rows.push(
+            setting_row(
+                p,
+                "remote-stt-api-key-row",
+                tr("Bearer key"),
+                Some(tr(
+                    "Write-only inline key (hidden once saved; prefer key file)",
+                )),
+                secret_input_control(
+                    p,
+                    &ui.remote.stt_api_key,
+                    stt.api_key
+                        .as_deref()
+                        .is_some_and(|key| !key.trim().is_empty()),
+                    "remote-stt-api-key",
+                    tr("Remote speech-to-text bearer key"),
+                    |ui: &mut Ui| &mut ui.remote.stt_api_key,
+                    "remote-stt-api-key-clear",
+                    tr("Clear remote speech-to-text bearer key"),
+                    |ui: &mut Ui| {
+                        ui.remote.stt_api_key = TextEdit::new(String::new());
+                        ui.update(|settings| settings.remote_transcription.api_key = None);
+                    },
+                ),
+            )
+            .into(),
+        );
+        rows.push(
+            toggle_row(
+                p,
+                "remote-stt-allow-plaintext",
+                tr("Allow plaintext on Tailscale or localhost"),
+                tr("Permit ws:// or http:// only to loopback or Tailscale (100.64.0.0/10)"),
+                stt.allow_plaintext,
+                |ui: &mut Ui| {
+                    let next = !ui.settings.remote_transcription.allow_plaintext;
+                    ui.update(|settings| settings.remote_transcription.allow_plaintext = next);
+                },
             )
             .into(),
         );
@@ -506,25 +568,9 @@ pub(super) fn cleanup_section(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
             rows.push(
                 setting_row(
                     p,
-                    "remote-cleanup-api-key-row",
-                    tr("Bearer key"),
-                    Some(tr("Optional inline API key")),
-                    TextInput::new(&ui.remote.cleanup_api_key)
-                        .label(tr("Remote cleanup bearer key"))
-                        .placeholder(tr("Optional"))
-                        .width(Some(FIELD_WIDTH))
-                        .on_edit(|ui: &mut Ui| &mut ui.remote.cleanup_api_key)
-                        .build(p.k)
-                        .key("remote-cleanup-api-key"),
-                )
-                .into(),
-            );
-            rows.push(
-                setting_row(
-                    p,
                     "remote-cleanup-api-key-file-row",
                     tr("Bearer key file"),
-                    Some(tr("Optional path to a token file")),
+                    Some(tr("Recommended: path to a small regular token file")),
                     TextInput::new(&ui.remote.cleanup_api_key_file)
                         .label(tr("Remote cleanup bearer key file"))
                         .placeholder("~/.config/service/token")
@@ -532,6 +578,68 @@ pub(super) fn cleanup_section(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
                         .on_edit(|ui: &mut Ui| &mut ui.remote.cleanup_api_key_file)
                         .build(p.k)
                         .key("remote-cleanup-api-key-file"),
+                )
+                .into(),
+            );
+            rows.push(
+                setting_row(
+                    p,
+                    "remote-cleanup-api-key-row",
+                    tr("Bearer key"),
+                    Some(tr(
+                        "Write-only inline key (hidden once saved; prefer key file)",
+                    )),
+                    secret_input_control(
+                        p,
+                        &ui.remote.cleanup_api_key,
+                        pp.remote
+                            .api_key
+                            .as_deref()
+                            .is_some_and(|key| !key.trim().is_empty()),
+                        "remote-cleanup-api-key",
+                        tr("Remote cleanup bearer key"),
+                        |ui: &mut Ui| &mut ui.remote.cleanup_api_key,
+                        "remote-cleanup-api-key-clear",
+                        tr("Clear remote cleanup bearer key"),
+                        |ui: &mut Ui| {
+                            ui.remote.cleanup_api_key = TextEdit::new(String::new());
+                            ui.update(|settings| {
+                                settings
+                                    .dictation_processing
+                                    .default_mode
+                                    .post_processing
+                                    .remote
+                                    .api_key = None;
+                            });
+                        },
+                    ),
+                )
+                .into(),
+            );
+            rows.push(
+                toggle_row(
+                    p,
+                    "remote-cleanup-allow-plaintext",
+                    tr("Allow plaintext on Tailscale or localhost"),
+                    tr("Permit http:// only to loopback or Tailscale (100.64.0.0/10)"),
+                    pp.remote.allow_plaintext,
+                    |ui: &mut Ui| {
+                        let next = !ui
+                            .settings
+                            .dictation_processing
+                            .default_mode
+                            .post_processing
+                            .remote
+                            .allow_plaintext;
+                        ui.update(|settings| {
+                            settings
+                                .dictation_processing
+                                .default_mode
+                                .post_processing
+                                .remote
+                                .allow_plaintext = next;
+                        });
+                    },
                 )
                 .into(),
             );
@@ -744,5 +852,54 @@ pub(super) fn rewrite_step_summary(
                 pp.remote.s1_context.label(),
             )),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_only_editor_never_prefills_saved_inline_api_keys() {
+        let mut settings = AppSettings::default();
+        settings.remote_transcription.api_key = Some("saved-stt-secret".into());
+        settings
+            .dictation_processing
+            .default_mode
+            .post_processing
+            .remote
+            .api_key = Some("saved-cleanup-secret".into());
+
+        let mut editor = RemoteEditor::new(&settings);
+        assert!(editor.stt_api_key.text.is_empty());
+        assert!(editor.cleanup_api_key.text.is_empty());
+
+        // Projecting without typing preserves existing saved secrets.
+        let mut projected = settings.clone();
+        editor.project(&mut projected);
+        assert_eq!(
+            projected.remote_transcription.api_key.as_deref(),
+            Some("saved-stt-secret")
+        );
+        assert_eq!(
+            projected
+                .dictation_processing
+                .default_mode
+                .post_processing
+                .remote
+                .api_key
+                .as_deref(),
+            Some("saved-cleanup-secret")
+        );
+
+        // Typing a replacement writes it, and committed() clears the write-only input.
+        editor.stt_api_key = TextEdit::new("new-stt-secret");
+        editor.project(&mut projected);
+        assert_eq!(
+            projected.remote_transcription.api_key.as_deref(),
+            Some("new-stt-secret")
+        );
+        editor.committed(&projected);
+        assert!(editor.stt_api_key.text.is_empty());
     }
 }

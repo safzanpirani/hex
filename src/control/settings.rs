@@ -204,13 +204,27 @@ fn describe(key: &Key, json: &Value, environment: &access::Environment<'_>) -> S
         .pointer(&pointer(key.key))
         .cloned()
         .unwrap_or(Value::Null);
-    let value = match key.kind {
-        Kind::Shortcut(_) => match serde_json::from_value::<Option<HotkeyBinding>>(raw) {
-            Ok(Some(binding)) => Value::String(format_hotkey(&binding)),
-            _ => Value::Null,
-        },
-        Kind::NumberChoice(_) => Value::String(raw.to_string()),
-        _ => raw,
+    let value = if key.secret {
+        mask_secret_value(raw)
+    } else {
+        match key.kind {
+            Kind::Shortcut(_) => match serde_json::from_value::<Option<HotkeyBinding>>(raw) {
+                Ok(Some(binding)) => Value::String(format_hotkey(&binding)),
+                _ => Value::Null,
+            },
+            Kind::NumberChoice(_) => Value::String(raw.to_string()),
+            Kind::Json
+                if matches!(
+                    key.key,
+                    "dictation_processing.default_mode" | "dictation_processing.modes"
+                ) =>
+            {
+                let mut scrubbed = raw;
+                scrub_remote_secrets(&mut scrubbed);
+                scrubbed
+            }
+            _ => raw,
+        }
     };
     SettingValue {
         key: key.key.into(),
@@ -225,6 +239,35 @@ fn describe(key: &Key, json: &Value, environment: &access::Environment<'_>) -> S
         writable: access.writable,
         about: key.about.into(),
         available: access.supported,
+    }
+}
+
+fn mask_secret_value(raw: Value) -> Value {
+    match raw {
+        Value::String(text) if !text.trim().is_empty() => Value::String("[redacted]".into()),
+        _ => Value::Null,
+    }
+}
+
+fn scrub_remote_secrets(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(remote) = map.get_mut("remote")
+                && let Value::Object(remote_map) = remote
+                && let Some(api_key) = remote_map.get_mut("api_key")
+            {
+                *api_key = mask_secret_value(api_key.take());
+            }
+            for entry in map.values_mut() {
+                scrub_remote_secrets(entry);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_remote_secrets(item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1084,6 +1127,80 @@ mod tests {
         assert_eq!(
             change.settings.labs.voice_prompt_phrase, "say it better",
             "a refused draft leaves the saved phrase"
+        );
+    }
+
+    #[test]
+    fn remote_inline_api_keys_are_masked_in_list_and_get_and_remain_writable() {
+        let mut settings = AppSettings::default();
+        settings = apply(
+            &settings,
+            "remote_transcription.api_key",
+            "sk-stt-secret-123",
+            &rules(),
+        )
+        .unwrap()
+        .settings;
+        settings = apply(
+            &settings,
+            "dictation_processing.default_mode.post_processing.remote.api_key",
+            "sk-cleanup-secret-456",
+            &rules(),
+        )
+        .unwrap()
+        .settings;
+        assert_eq!(
+            settings.remote_transcription.api_key.as_deref(),
+            Some("sk-stt-secret-123")
+        );
+        assert_eq!(
+            settings
+                .dictation_processing
+                .default_mode
+                .post_processing
+                .remote
+                .api_key
+                .as_deref(),
+            Some("sk-cleanup-secret-456")
+        );
+
+        // `get` and `list` must mask both direct keys and nested mode JSON.
+        let stt_get = get(&settings, "remote_transcription.api_key").unwrap();
+        assert_eq!(stt_get[0].value, Value::String("[redacted]".into()));
+        let cleanup_get = get(
+            &settings,
+            "dictation_processing.default_mode.post_processing.remote.api_key",
+        )
+        .unwrap();
+        assert_eq!(cleanup_get[0].value, Value::String("[redacted]".into()));
+
+        let all = list(&settings);
+        let dumped = serde_json::to_string(&all).unwrap();
+        assert!(
+            !dumped.contains("sk-stt-secret-123"),
+            "leaked in list: {dumped}"
+        );
+        assert!(
+            !dumped.contains("sk-cleanup-secret-456"),
+            "leaked in list: {dumped}"
+        );
+
+        let default_mode_get = get(&settings, "dictation_processing.default_mode").unwrap();
+        let mode_json = serde_json::to_string(&default_mode_get).unwrap();
+        assert!(
+            !mode_json.contains("sk-cleanup-secret-456"),
+            "leaked in default_mode: {mode_json}"
+        );
+        assert!(mode_json.contains("[redacted]"));
+
+        // `none` clears the secret back to null.
+        let cleared = apply(&settings, "remote_transcription.api_key", "none", &rules())
+            .unwrap()
+            .settings;
+        assert_eq!(cleared.remote_transcription.api_key, None);
+        assert_eq!(
+            get(&cleared, "remote_transcription.api_key").unwrap()[0].value,
+            Value::Null
         );
     }
 

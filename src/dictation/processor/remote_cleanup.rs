@@ -237,6 +237,8 @@ fn request_cleanup(
         return Err("remote cleanup model is not configured".into());
     }
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    crate::app_settings::validate_remote_http_url(&url, settings.allow_plaintext)?;
+    let token = settings.resolve_bearer_token()?;
 
     let user_content: String;
     let (system_content, user_ref, template_kwargs) = match provider {
@@ -281,14 +283,14 @@ fn request_cleanup(
     let body = serde_json::to_vec(&payload)
         .map_err(|error| format!("could not encode remote cleanup request: {error}"))?;
 
-    let agent = crate::net::agent(&url, |config| {
+    let agent = crate::app_settings::remote_http_agent(&url, settings.allow_plaintext, |config| {
         config
             .timeout_connect(Some(deadline.min(Duration::from_secs(3))))
             .timeout_global(Some(deadline))
             .http_status_as_error(false)
     });
     let mut request = agent.post(&url).header("Content-Type", "application/json");
-    if let Some(token) = settings.bearer_token() {
+    if let Some(token) = token.as_deref() {
         request = request.header("Authorization", &format!("Bearer {token}"));
     }
     let response = request
@@ -406,6 +408,7 @@ mod tests {
 
         let settings = RemoteCleanupSettings {
             base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+            allow_plaintext: true,
             model: None, // defaults to s1-mini
             api_key: Some("cleanup-key".into()),
             ..Default::default()
@@ -482,6 +485,7 @@ mod tests {
 
         let settings = RemoteCleanupSettings {
             base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+            allow_plaintext: true,
             ..Default::default()
         };
         let (outcome, obs) = run(
@@ -515,6 +519,7 @@ mod tests {
 
         let settings = RemoteCleanupSettings {
             base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+            allow_plaintext: true,
             ..Default::default()
         };
         let (outcome, obs) = run(
@@ -573,6 +578,7 @@ mod tests {
                     provider: PostProcessingProvider::S1Mini,
                     remote: RemoteCleanupSettings {
                         base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                        allow_plaintext: true,
                         ..Default::default()
                     },
                     ..Default::default()
