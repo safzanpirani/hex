@@ -731,6 +731,47 @@ pub(super) fn drive_yielding(
     }
 }
 
+impl Source {
+    /// Whether this transcript came from a remote STT endpoint rather than a local model.
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::RemoteStream | Self::RemoteHttp)
+    }
+}
+
+impl Worker {
+    pub(super) fn finish_dictation(
+        &mut self,
+        pause_chunks: Option<pause_chunks::PauseChunkFinish>,
+        clip: Vec<f32>,
+        offline: Offline,
+        source: Source,
+        job: Job,
+    ) {
+        use crate::transcription::remote_http::{HttpFinishOutcome, try_worker_finish};
+        match try_worker_finish(&clip, &self.stalled, job) {
+            HttpFinishOutcome::Done => self.chunk_cache = None,
+            HttpFinishOutcome::Fallback { job, started } => {
+                self.chunk_cache = None;
+                self.offline(
+                    clip,
+                    offline,
+                    Source::Fallback("remote HTTP transcription failed".into()),
+                    started,
+                    job,
+                );
+            }
+            HttpFinishOutcome::Inactive(job) => {
+                if let Some(finish) = pause_chunks {
+                    self.run_chunked_finish(finish, clip, offline, job);
+                } else {
+                    self.chunk_cache = None;
+                    self.run_offline(clip, offline, source, job);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn finish_stream(
     stream: &mut impl StreamFeed,
     clip: &[f32],

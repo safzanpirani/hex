@@ -281,7 +281,8 @@ impl DictationWorker {
         // the first dictation reloads it, so memory stays free until then.
         // Apple Speech holds no model of Hex's and stays loaded.
         let parked = (crate::labs::unload_idle().is_some()
-            || crate::transcription::remote_stream::active())
+            || crate::transcription::remote_stream::active()
+            || crate::transcription::remote_http::active())
             && validate(&selection).is_ok_and(|definition| definition.runtime.is_gguf());
         let engine = if parked {
             TranscriptionEngine::start_parked(selection)
@@ -455,9 +456,12 @@ impl DictationWorker {
         // read had found by then: they stand in for the clip's start when
         // those are this capture's terms.
         let uses_terms = crate::dictation::vocabulary::uses_terms();
-        let pause_chunks = clip
-            .take_pause_chunks()
-            .filter(|chunks| chunks.reusable_for(&selection, &screen_terms, uses_terms));
+        let pause_chunks = (!remote_http)
+            .then(|| {
+                clip.take_pause_chunks()
+                    .filter(|chunks| chunks.reusable_for(&selection, &screen_terms, uses_terms))
+            })
+            .flatten();
         let _capture = clip.take_capture_marker();
         let samples = clip.into_transcription_samples();
         crate::dictation::diagnostics::persist(&samples);
@@ -466,13 +470,7 @@ impl DictationWorker {
             _ => crate::history::Recording::keep(&samples),
         };
         let prepare_ms = submitted_at.elapsed().as_millis();
-        let offline_lang = language.clone();
         let offline = Box::new(move |model: &mut WarmTranscriber, samples: Vec<f32>| {
-            if let Some(text) =
-                crate::transcription::remote_http::try_dictation(&samples, audio_ms, &offline_lang)
-            {
-                return Ok(text);
-            }
             let _busy = DictationInference::begin();
             let transcriber = model
                 .activate(&selection)

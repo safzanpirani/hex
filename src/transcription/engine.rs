@@ -246,14 +246,12 @@ pub(crate) struct Job {
 }
 
 impl Job {
-    fn start(&self) {
+    pub(in crate::transcription) fn start(&self) {
         let _ = self.reply.send(Reply::Started);
     }
-
     pub(in crate::transcription) fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
-
     pub(in crate::transcription) fn finish(self, result: Result<Transcribed, String>) {
         let _ = self.reply.send(Reply::Done(result));
     }
@@ -278,6 +276,7 @@ pub struct Transcribed {
 pub enum Source {
     Stream,
     RemoteStream,
+    RemoteHttp,
     Chunked,
     Offline,
     Fallback(String),
@@ -288,16 +287,13 @@ impl Source {
         match self {
             Self::Stream => "stream",
             Self::RemoteStream => "remote-stream",
+            Self::RemoteHttp => "remote-http",
             Self::Chunked => "chunked",
             Self::Offline => "offline",
             Self::Fallback(_) => "fallback",
         }
     }
 
-    /// Whether this transcript came from a remote STT endpoint rather than a local model.
-    pub fn is_remote(&self) -> bool {
-        matches!(self, Self::RemoteStream)
-    }
 }
 
 /// The token of the job or stream the worker is running, so dropping the
@@ -665,7 +661,9 @@ impl TranscriptionEngine {
     /// parked). Sends zero commands until a long dictation crosses a natural
     /// pause, so short dictations take the single-clip path untouched.
     pub fn begin_pause_chunks(&self) -> Option<PauseChunks> {
-        (!crate::transcription::remote_stream::active()).then_some(())?;
+        (!crate::transcription::remote_stream::active()
+            && !crate::transcription::remote_http::active())
+        .then_some(())?;
         let selection = self.held_selection()?;
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
         Some(PauseChunks::new(
@@ -724,9 +722,6 @@ impl TranscriptionEngine {
             pause_chunks,
             clip,
             Box::new(|model, clip| {
-                if let Some(text) = crate::transcription::remote_http::try_clip(&clip) {
-                    return Ok(text);
-                }
                 let clip =
                     padded_whole_clip(clip, crate::labs::skip_pauses(), Some(model.model_id()));
                 model
@@ -1212,12 +1207,7 @@ impl Worker {
                     };
                     self.dictating.store(true, Ordering::Release);
                     crate::dictation::vocabulary::for_dictation(|| {
-                        if let Some(finish) = pause_chunks {
-                            self.run_chunked_finish(finish, clip, offline, job);
-                        } else {
-                            self.chunk_cache = None;
-                            self.run_offline(clip, offline, source, job);
-                        }
+                        self.finish_dictation(pause_chunks, clip, offline, source, job);
                     });
                     self.dictating.store(false, Ordering::Release);
                 }
@@ -1578,9 +1568,100 @@ mod tests {
     #[test]
     fn source_labels_distinguish_fallbacks() {
         assert_eq!(Source::Stream.label(), "stream");
+        assert_eq!(Source::RemoteStream.label(), "remote-stream");
+        assert_eq!(Source::RemoteHttp.label(), "remote-http");
         assert_eq!(Source::Chunked.label(), "chunked");
         assert_eq!(Source::Offline.label(), "offline");
         assert_eq!(Source::Fallback("x".into()).label(), "fallback");
+        assert!(Source::RemoteStream.is_remote());
+        assert!(Source::RemoteHttp.is_remote());
+        assert!(!Source::Offline.is_remote());
+    }
+
+    #[test]
+    fn remote_http_finishes_complete_clip_without_needing_local_model() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0_usize;
+            while let Ok(n) = sock.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers = String::from_utf8_lossy(&raw[..end]);
+                    content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let json = r#"{"text":"Transcribed without local model."}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                json.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let previous = crate::app_settings::remote_transcription();
+        crate::app_settings::apply_remote_transcription(
+            &crate::app_settings::RemoteTranscriptionSettings {
+                enabled: true,
+                mode: crate::app_settings::RemoteTranscriptionMode::Openai,
+                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                model: Some("fluid-speech-pro".into()),
+                allow_plaintext: true,
+                send_vocabulary: false,
+                ..Default::default()
+            },
+        );
+
+        let engine = TranscriptionEngine::start_parked(
+            crate::transcription::models::TranscriptionSelection {
+                language: "zz".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let clip = vec![0.1_f32; 3_200];
+        let result = engine
+            .finish_with(
+                None,
+                clip,
+                Box::new(|_, _| panic!("local offline callback must not run when HTTP succeeds")),
+            )
+            .unwrap()
+            .wait();
+        crate::app_settings::apply_remote_transcription(&previous);
+        server.join().unwrap();
+
+        let transcribed = result.unwrap();
+        assert_eq!(transcribed.source, Source::RemoteHttp);
+        assert_eq!(transcribed.text, "Transcribed without local model.");
     }
 
     #[test]
