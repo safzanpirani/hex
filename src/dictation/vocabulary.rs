@@ -447,6 +447,54 @@ pub(crate) fn correct_sounds_like(transcript: &mut transcribe_cpp::Transcript) {
     correct(transcript, &corrections);
 }
 
+/// Replaces each listed "sounds like" spelling in plain `text` with its term.
+pub(crate) fn correct_sounds_like_text(text: &str) -> String {
+    match sounds_like_corrections() {
+        Some(corrections) => corrections.phrases.replace(text),
+        None => text.to_owned(),
+    }
+}
+
+/// Up to `MAX_BIASED_TERMS` terms for a remote streaming ASR session's opening config.
+pub(crate) fn remote_stream_terms() -> Vec<String> {
+    transcription_entries()
+        .into_iter()
+        .take(MAX_BIASED_TERMS)
+        .map(|entry| entry.term)
+        .collect()
+}
+
+/// Applies Hex's vocabulary (`sounds_like` spellings and canonical casing for
+/// mixed-case or punctuated terms) after a remote cleanup pass.
+pub(crate) fn apply_post_cleanup(text: &str, entries: &[VocabularyEntry]) -> String {
+    if entries.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    let after_sounds_like = match corrections_for(entries) {
+        Some(corrections) => corrections.phrases.replace(text),
+        None => text.to_owned(),
+    };
+    let casing_rules: Vec<TextReplacement> = entries
+        .iter()
+        .filter_map(|entry| {
+            let term = entry.term.trim();
+            let has_distinct_casing = term.chars().any(char::is_uppercase)
+                || term
+                    .chars()
+                    .any(|c| !c.is_alphanumeric() && !c.is_whitespace());
+            (has_distinct_casing && spelling_is_usable(term)).then(|| TextReplacement {
+                matched_phrase: term.to_owned(),
+                output: term.to_owned(),
+            })
+        })
+        .collect();
+    if casing_rules.is_empty() {
+        after_sounds_like
+    } else {
+        ReplacementSet::new(&casing_rules).replace(&after_sounds_like)
+    }
+}
+
 fn correct(transcript: &mut transcribe_cpp::Transcript, corrections: &SoundsLikeCorrections) {
     transcript.text = corrections.phrases.replace(&transcript.text);
     for segment in &mut transcript.segments {

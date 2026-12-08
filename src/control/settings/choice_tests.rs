@@ -10,7 +10,8 @@ use crate::app_settings::{
     AppSettings, AppearanceTheme, CALENDAR_LEAD_MINUTES, CapsLockLight, ChineseScript,
     DictationStyle, ExportSize, HotkeyKey, HotkeySlot, IndicatorPosition,
     KEEP_MICROPHONE_OPEN_SECONDS, MaxResolution, MeetingIndicatorCorner, MeetingPolicy,
-    MeetingRetention, MeetingSummaries, RecordingAudioBehavior, RecordingQuality,
+    MeetingRetention, MeetingSummaries, PostProcessingProvider, RecordingAudioBehavior,
+    RecordingQuality, RemoteTranscriptionMode, S1Context, S1Structure, S1Styling,
     SCREENSHOT_FRAME_RATES, TranscriptionDevice, UNLOAD_IDLE_MINUTES, UpdateChannel,
 };
 
@@ -142,6 +143,19 @@ fn every_choice_key_matches_its_enum_serde_names() {
             "transcription_device" => serde_names(&TranscriptionDevice::ALL),
             "indicator_position" => serde_names(&IndicatorPosition::ALL),
             "updates.channel" => serde_names(&UpdateChannel::ALL),
+            "remote_transcription.mode" => serde_names(&RemoteTranscriptionMode::ALL),
+            "dictation_processing.default_mode.post_processing.provider" => {
+                serde_names(&PostProcessingProvider::ALL)
+            }
+            "dictation_processing.default_mode.post_processing.remote.s1_styling" => {
+                serde_names(&S1Styling::ALL)
+            }
+            "dictation_processing.default_mode.post_processing.remote.s1_structure" => {
+                serde_names(&S1Structure::ALL)
+            }
+            "dictation_processing.default_mode.post_processing.remote.s1_context" => {
+                serde_names(&S1Context::ALL)
+            }
             #[cfg(hex_capture)]
             "capture.transcriber" => serde_names(&crate::app_settings::CaptureTranscriber::ALL),
             other => panic!(

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use serde::{Deserialize, Serialize};
 
-use crate::app_settings::DictationStyle;
+use crate::app_settings::{DictationStyle, PostProcessingProvider, RemoteCleanupSettings};
 use crate::desktop::opencode_service::Service;
 use crate::dictation::context::{ContextSelector, ContextSnapshot};
 use crate::dictation::numbers::numbers_only;
@@ -14,6 +14,7 @@ use crate::dictation::vocabulary::VocabularyEntry;
 
 mod generation;
 mod processed;
+pub(crate) mod remote_cleanup;
 mod short_rewrite;
 mod voice_prompt;
 
@@ -111,6 +112,8 @@ pub struct Profile {
     /// Dictations under this many words skip the rewrite while Labs › Paste
     /// short dictations fast is on; 0 never skips.
     skip_under_words: u32,
+    provider: PostProcessingProvider,
+    remote: RemoteCleanupSettings,
 }
 
 impl Profile {
@@ -128,6 +131,8 @@ impl Profile {
             neutral_voice: false,
             prompt_rewrite: false,
             skip_under_words: 0,
+            provider: PostProcessingProvider::Opencode,
+            remote: RemoteCleanupSettings::default(),
         }
     }
 
@@ -238,10 +243,14 @@ impl Profile {
         } else {
             transformations
         };
+        let locked = settings.provider == PostProcessingProvider::Opencode
+            && policy.locks(Lock::OpenCodeProcessing);
         let mut profile = Self::new(name, &settings.prompt)
-            .ai_enabled(settings.enabled && !policy.locks(Lock::OpenCodeProcessing))
+            .ai_enabled(settings.enabled && !locked)
             .replacements(replacements)
             .transformations(transformations);
+        profile.provider = settings.provider;
+        profile.remote = settings.remote.clone();
         if let Some((provider, model)) = settings
             .model
             .as_deref()
@@ -723,16 +732,55 @@ impl Profiles {
                 language,
             );
         }
-        let prompt = prompt(
-            profile,
-            &corrected,
-            context,
-            &crate::dictation::vocabulary::merged(
-                &profile.vocabulary,
-                &crate::dictation::vocabulary::entries(),
-            ),
-            source,
+        let merged_vocab = crate::dictation::vocabulary::merged(
+            &profile.vocabulary,
+            &crate::dictation::vocabulary::entries(),
         );
+        if profile.provider != PostProcessingProvider::Opencode {
+            let (outcome, observation) = remote_cleanup::run(
+                &profile.name,
+                profile.provider,
+                &profile.remote,
+                &profile.prompt,
+                transcript,
+                profile.deadline,
+                cancelled,
+                &merged_vocab,
+                &self.global,
+                &profile.replacements,
+            );
+            return match outcome {
+                remote_cleanup::CleanupOutcome::Empty => Processed {
+                    text: String::new(),
+                    nothing: true,
+                    observation: Some(observation),
+                    transformations: Vec::new(),
+                },
+                remote_cleanup::CleanupOutcome::Text(text) => with_style(
+                    Processed {
+                        text,
+                        nothing: false,
+                        observation: Some(observation),
+                        transformations: profile.transformations.clone(),
+                    },
+                    style,
+                    is_dictation,
+                    language,
+                ),
+                remote_cleanup::CleanupOutcome::Fallback => with_style(
+                    Processed {
+                        text: corrected,
+                        nothing: false,
+                        observation: Some(observation),
+                        transformations: profile.transformations.clone(),
+                    },
+                    style,
+                    is_dictation,
+                    language,
+                ),
+            };
+        }
+        let prompt = prompt(profile, &corrected, context, &merged_vocab, source);
         let (text, observation) = generate_observed(
             &prompt,
             profile.model.as_ref(),

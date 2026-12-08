@@ -35,12 +35,15 @@ pub(crate) mod preparation;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) mod prompt_echo;
 pub(crate) mod readiness;
+pub(crate) mod remote_http;
+pub(crate) mod remote_stream;
 pub(crate) mod service;
 pub(crate) mod speech_detector;
 pub(crate) mod stream;
 pub(crate) mod stream_tuning;
 pub(crate) mod subtitle_credits;
 pub(crate) mod transcript;
+mod ws_client;
 
 #[cfg(target_os = "macos")]
 use color_eyre::eyre::Result;

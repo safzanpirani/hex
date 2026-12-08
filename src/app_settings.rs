@@ -27,6 +27,7 @@ mod meeting_folder;
 mod meetings;
 mod microphone_key;
 mod persistence;
+mod remote;
 mod screenshots;
 #[cfg(target_os = "linux")]
 pub(crate) use persistence::LaunchLoad;
@@ -51,6 +52,7 @@ pub use meeting_folder::default_meeting_output_folder;
 pub use meetings::*;
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use microphone_key::{MicrophoneKey, MicrophoneKeyTap};
+pub use remote::*;
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub use screenshots::{
     ExportSize, MaxResolution, RECORD_MICROPHONE_DEFAULT, RECORD_MICROPHONE_NONE, RecordKind,
@@ -348,6 +350,7 @@ pub struct AppSettings {
     pub terminal_paste_hotkey: Option<HotkeyBinding>,
     pub show_dock_icon: bool,
     pub transcription: TranscriptionSelection,
+    pub remote_transcription: RemoteTranscriptionSettings,
     pub chinese_script: ChineseScript,
     #[serde(default = "chinese::default_cjk_spacing")]
     pub cjk_spacing: bool,
@@ -516,6 +519,7 @@ impl Default for AppSettings {
             terminal_paste_hotkey: None,
             show_dock_icon: true,
             transcription: default_transcription(),
+            remote_transcription: RemoteTranscriptionSettings::default(),
             chinese_script: ChineseScript::default(),
             cjk_spacing: chinese::default_cjk_spacing(),
             clean_up_what_i_say: dictation_defaults::default_clean_up_what_i_say(),
@@ -878,6 +882,7 @@ impl AppSettings {
         MEETINGS_ENABLED.store(self.meetings.available(), Ordering::Release);
         crate::meeting::watcher::wake();
         crate::labs::apply(&self.labs);
+        remote::apply_remote_transcription(&self.remote_transcription);
         screenshots::apply_screenshots(self);
         #[cfg(hex_capture)]
         {

@@ -4,7 +4,7 @@ use super::*;
 /// The clip is authoritative: a stream fed well past its trimmed end, or one
 /// that produced nothing, is reported unusable so the caller falls back.
 /// The live stream as the worker drives it.
-pub(super) trait StreamFeed {
+pub(in crate::transcription) trait StreamFeed {
     fn feed(&mut self, samples: &[f32]) -> Result<(), String>;
     fn finalize(&mut self) -> Result<String, String>;
     fn partial(&self) -> Partial;
@@ -585,20 +585,20 @@ pub(super) fn whole_clip(clip: Vec<f32>, skip_pauses: bool) -> Vec<f32> {
 }
 
 #[derive(Default)]
-pub(super) struct FeedStats {
-    pub(super) feed_ms: u128,
-    pub(super) feeds: u32,
+pub(in crate::transcription) struct FeedStats {
+    pub(in crate::transcription) feed_ms: u128,
+    pub(in crate::transcription) feeds: u32,
     /// Changes of text published for live text.
-    pub(super) partials: u32,
+    pub(in crate::transcription) partials: u32,
     /// Pause audio the stream never heard.
-    pub(super) pauses_dropped_ms: usize,
+    pub(in crate::transcription) pauses_dropped_ms: usize,
 }
 
 /// Handles commands while stream `id` is open, publishing its text to
 /// `partials` after each feed when live text is on. Foreground work waits in
 /// `deferred` until the stream ends; background work is skipped; any other
 /// command interrupts the stream.
-pub(super) fn drive_stream(
+pub(in crate::transcription) fn drive_stream(
     id: u64,
     stream: &mut impl StreamFeed,
     commands: &Receiver<Command>,

@@ -61,6 +61,7 @@ mod picker;
 mod platform;
 mod platform_settings;
 mod practice;
+mod remote;
 mod scenes;
 #[cfg(hex_capture)]
 mod scrawl;
@@ -564,6 +565,7 @@ pub(crate) struct Ui {
     capture_folder: Option<crate::desktop::file_dialog::Pending>,
     modes: modes::ModesPane,
     output: output::OutputPane,
+    remote: remote::RemoteEditor,
     picker: picker::Picker,
     /// Speech models already on this computer, and choosing one.
     found: found::FoundState,
@@ -599,6 +601,7 @@ pub(crate) struct Ui {
 #[derive(Clone, Copy, Debug)]
 struct Drafts {
     modes: bool,
+    remote: bool,
     vocabulary: bool,
     labs: labs::LabDrafts,
 }
@@ -660,6 +663,7 @@ impl Ui {
 
     fn with(settings: AppSettings, service: Service) -> Self {
         let modes = modes::ModesPane::new(&settings);
+        let remote = remote::RemoteEditor::new(&settings);
         let vocabulary = vocabulary::VocabularyEditor::new(&settings.vocabulary);
         let mut meetings = meetings::MeetingsPane::default();
         meetings
@@ -708,6 +712,7 @@ impl Ui {
             capture_folder: None,
             modes,
             output: output::OutputPane::default(),
+            remote,
             picker: picker::Picker::default(),
             found: found::FoundState::default(),
             explainer: explainer::Explainer::default(),
@@ -823,6 +828,7 @@ impl Ui {
         );
         self.settings = candidate;
         self.modes.committed(&self.settings);
+        self.remote.committed(&self.settings);
         self.vocabulary.committed();
         self.draft_since = None;
         self.settings_changed();
@@ -845,6 +851,7 @@ impl Ui {
     fn drafted_inner(&self, check_all: bool) -> AppSettings {
         let mut candidate = self.settings.clone();
         self.modes.project(&mut candidate);
+        self.remote.project(&mut candidate);
         if (check_all || self.vocabulary.drafts_dirty)
             && !self.vocabulary.matches_saved(&self.settings.vocabulary)
         {
@@ -864,6 +871,7 @@ impl Ui {
         self.modes.project(&mut modes);
         Drafts {
             modes: modes.dictation_processing != settings.dictation_processing,
+            remote: self.remote.dirty(settings),
             vocabulary: self.vocabulary.drafts_dirty
                 && !self.vocabulary.matches_saved(&settings.vocabulary),
             labs: self.lab_store.drafts(settings),
@@ -1045,6 +1053,7 @@ impl Ui {
         if changed {
             let drafts = self.drafts();
             self.modes.adopt(&service, drafts.modes);
+            self.remote.adopt(&service, drafts.remote);
             if service.dictation_processing != self.settings.dictation_processing {
                 self.open = None;
             }

@@ -280,7 +280,8 @@ impl DictationWorker {
         // Labs › Free memory when idle parks a GGUF model at launch too:
         // the first dictation reloads it, so memory stays free until then.
         // Apple Speech holds no model of Hex's and stays loaded.
-        let parked = crate::labs::unload_idle().is_some()
+        let parked = (crate::labs::unload_idle().is_some()
+            || crate::transcription::remote_stream::active())
             && validate(&selection).is_ok_and(|definition| definition.runtime.is_gguf());
         let engine = if parked {
             TranscriptionEngine::start_parked(selection)
@@ -444,7 +445,11 @@ impl DictationWorker {
         // gives up its live stream, whose vocabulary is fixed when it starts
         // (before the window was read); a model that ignores them keeps it.
         let screen_terms = context.screen_terms.clone();
-        let keeps_stream = screen_terms.is_empty() || !crate::dictation::vocabulary::uses_terms();
+        let remote_http = crate::transcription::remote_http::active();
+        let keeps_stream = !remote_http
+            && (crate::transcription::remote_stream::active()
+                || screen_terms.is_empty()
+                || !crate::dictation::vocabulary::uses_terms());
         let stream = clip.take_stream().filter(|_| keeps_stream);
         // Pause chunks decoded during the hold heard the terms the window
         // read had found by then: they stand in for the clip's start when
@@ -461,7 +466,13 @@ impl DictationWorker {
             _ => crate::history::Recording::keep(&samples),
         };
         let prepare_ms = submitted_at.elapsed().as_millis();
+        let offline_lang = language.clone();
         let offline = Box::new(move |model: &mut WarmTranscriber, samples: Vec<f32>| {
+            if let Some(text) =
+                crate::transcription::remote_http::try_dictation(&samples, audio_ms, &offline_lang)
+            {
+                return Ok(text);
+            }
             let _busy = DictationInference::begin();
             let transcriber = model
                 .activate(&selection)

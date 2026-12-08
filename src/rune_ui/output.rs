@@ -140,9 +140,10 @@ fn steps(ui: &Ui, mode: &DictationMode) -> Vec<Step> {
         });
     }
     if mode.post_processing.enabled {
+        let (title, detail) = super::remote::rewrite_step_summary(&mode.post_processing);
         steps.push(Step {
-            title: tr("Rewrite with OpenCode").into(),
-            detail: mode.post_processing.model.clone(),
+            title,
+            detail,
             runner: Runner::Rewrite,
         });
     }
@@ -224,6 +225,7 @@ pub(super) fn pane(ui: &Ui, p: Paint, reduced: bool, layer: &mut Vec<El>) -> El 
     if ui.records_shortcuts() {
         content = content.child(without_processing(ui, p));
     }
+    content = content.child(super::remote::cleanup_section(ui, p, layer));
     super::scroll_body(p.k, "output-scroll", content)
 }
 

@@ -319,6 +319,46 @@ pub(super) const KEYS: &[Key] = &[
         MODEL_CHANGE,
     ),
     key(
+        "remote_transcription.enabled",
+        Kind::Bool,
+        "Use a remote speech-to-text endpoint instead of local transcription, with automatic local fallback; off by default",
+    ),
+    key(
+        "remote_transcription.mode",
+        Kind::Choice(&["stream", "openai"]),
+        "Remote speech-to-text transport: stream (real-time WebSocket) or openai (batch HTTP at key release)",
+    ),
+    optional(
+        "remote_transcription.stream_url",
+        Kind::Text,
+        "WebSocket URL for remote streaming speech-to-text (ws://host:port)",
+    ),
+    optional(
+        "remote_transcription.base_url",
+        Kind::Text,
+        "OpenAI-compatible base URL for remote batch speech-to-text (POST <base>/audio/transcriptions)",
+    ),
+    optional(
+        "remote_transcription.model",
+        Kind::Text,
+        "Model name sent to the remote OpenAI-compatible speech-to-text endpoint",
+    ),
+    optional(
+        "remote_transcription.api_key",
+        Kind::Text,
+        "Optional bearer key for the remote speech-to-text endpoint",
+    ),
+    optional(
+        "remote_transcription.api_key_file",
+        Kind::Path,
+        "Optional path to a file containing the bearer token for remote speech-to-text",
+    ),
+    key(
+        "remote_transcription.send_vocabulary",
+        Kind::Bool,
+        "Send Hex's vocabulary terms to the remote speech-to-text endpoint; on by default",
+    ),
+    key(
         "chinese_script",
         Kind::Choice(&["simplified", "traditional_tw", "traditional_hk"]),
         "How Chinese dictation writes characters: simplified (the default), \
@@ -359,6 +399,61 @@ pub(super) const KEYS: &[Key] = &[
         "dictation_processing.default_mode",
         Kind::Json,
         "The Global mode: replacements, transformations, and rewriting",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.enabled",
+        Kind::Bool,
+        "Enable the Global mode's rewrite / remote cleanup step",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.provider",
+        Kind::Choice(&["opencode", "openai", "s1_mini"]),
+        "Global mode rewrite backend: opencode, openai (OpenAI-compatible chat), or s1_mini (Superwhisper S1-mini)",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.prompt",
+        Kind::Text,
+        "System prompt for Global mode rewriting (OpenCode and OpenAI-compatible providers)",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.deadline_seconds",
+        Kind::Integer { min: 1, max: 300 },
+        "Seconds to wait for Global mode rewrite / remote cleanup before falling back",
+    ),
+    optional(
+        "dictation_processing.default_mode.post_processing.remote.base_url",
+        Kind::Text,
+        "Base URL for Global mode's OpenAI-compatible or S1-mini chat cleanup endpoint",
+    ),
+    optional(
+        "dictation_processing.default_mode.post_processing.remote.model",
+        Kind::Text,
+        "Model name for Global mode's remote cleanup endpoint (defaults to s1-mini for s1_mini provider)",
+    ),
+    optional(
+        "dictation_processing.default_mode.post_processing.remote.api_key",
+        Kind::Text,
+        "Optional bearer key for Global mode's remote cleanup endpoint",
+    ),
+    optional(
+        "dictation_processing.default_mode.post_processing.remote.api_key_file",
+        Kind::Path,
+        "Optional path to a file containing the bearer token for Global mode's remote cleanup",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.remote.s1_styling",
+        Kind::Choice(&["casual", "semi_casual", "semi_formal", "formal"]),
+        "S1-mini styling control for Global mode: casual, semi_casual, semi_formal (default), or formal",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.remote.s1_structure",
+        Kind::Choice(&["prose", "lists"]),
+        "S1-mini structure control for Global mode: prose (default) or lists",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.remote.s1_context",
+        Kind::Choice(&["general", "email"]),
+        "S1-mini context control for Global mode: general (default) or email",
     ),
     key(
         "dictation_processing.modes",

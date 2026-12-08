@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 pub(crate) mod pause_casing;
 mod pause_chunks;
 mod slot;
-mod streaming;
+pub(in crate::transcription) mod streaming;
 mod yielding;
 
 pub use pause_chunks::PauseChunks;
@@ -250,7 +250,11 @@ impl Job {
         let _ = self.reply.send(Reply::Started);
     }
 
-    fn finish(self, result: Result<Transcribed, String>) {
+    pub(in crate::transcription) fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub(in crate::transcription) fn finish(self, result: Result<Transcribed, String>) {
         let _ = self.reply.send(Reply::Done(result));
     }
 }
@@ -273,11 +277,9 @@ pub struct Transcribed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     Stream,
-    /// Completed pause-separated chunks decoded offline during capture, joined
-    /// with the final tail chunk at release.
+    RemoteStream,
     Chunked,
     Offline,
-    /// The stream could not be used; the reason is logged with the result.
     Fallback(String),
 }
 
@@ -285,6 +287,7 @@ impl Source {
     pub fn label(&self) -> &str {
         match self {
             Self::Stream => "stream",
+            Self::RemoteStream => "remote-stream",
             Self::Chunked => "chunked",
             Self::Offline => "offline",
             Self::Fallback(_) => "fallback",
@@ -621,14 +624,15 @@ impl TranscriptionEngine {
     }
 
     fn begin_where(&self, head_ignored: usize, forced: bool) -> Option<LiveStream> {
-        if !self.streams() {
+        let remote = crate::transcription::remote_stream::active();
+        if !remote && !self.streams() {
             return None;
         }
         let partials = (self.live_text)().then(Partials::default);
-        let held = self.held.lock().unwrap_or_else(|error| error.into_inner());
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let skip = held.skips_stream_without_live_text();
         drop(held);
-        if !forced && partials.is_none() && skip {
+        if !remote && !forced && partials.is_none() && skip {
             return None;
         }
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
@@ -656,6 +660,7 @@ impl TranscriptionEngine {
     /// parked). Sends zero commands until a long dictation crosses a natural
     /// pause, so short dictations take the single-clip path untouched.
     pub fn begin_pause_chunks(&self) -> Option<PauseChunks> {
+        (!crate::transcription::remote_stream::active()).then_some(())?;
         let selection = self.held_selection()?;
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
         Some(PauseChunks::new(
@@ -694,10 +699,8 @@ impl TranscriptionEngine {
 
     /// Whether the loaded model (or parked model) can stream on its device.
     pub(crate) fn streams(&self) -> bool {
-        self.held
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .streams()
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        crate::transcription::remote_stream::active() || held.streams()
     }
 
     /// Finishes a capture with its complete 16 kHz clip. Without a stream,
@@ -710,14 +713,15 @@ impl TranscriptionEngine {
         pause_chunks: Option<PauseChunks>,
         clip: Vec<f32>,
     ) -> Result<PendingTranscript> {
+        let stream = stream.filter(|_| !crate::transcription::remote_http::active());
         self.finish_with_chunks(
             stream,
             pause_chunks,
             clip,
             Box::new(|model, clip| {
-                // Labs › Skip long pauses, asked as the run starts, then
-                // padding that follows the cut rather than being trimmed by
-                // a trailing pause (#1629).
+                if let Some(text) = crate::transcription::remote_http::try_clip(&clip) {
+                    return Ok(text);
+                }
                 let clip =
                     padded_whole_clip(clip, crate::labs::skip_pauses(), Some(model.model_id()));
                 model
@@ -806,7 +810,9 @@ impl TranscriptionEngine {
             chunk_cancel,
             stalled: self.stalled.clone(),
             job,
-            stream_finish: self.deadlines.stream_finish,
+            stream_finish: crate::transcription::remote_stream::finish_deadline(
+                self.deadlines.stream_finish,
+            ),
         })
     }
 
@@ -1109,7 +1115,7 @@ struct Worker {
 }
 
 /// How a live stream ended inside the worker.
-enum StreamEnd {
+pub(in crate::transcription) enum StreamEnd {
     /// A finish for this stream: the final text, or why the stream is unusable.
     Finished {
         result: Result<String, String>,
@@ -1377,6 +1383,13 @@ impl Worker {
         commands: &Receiver<Command>,
         next: &mut VecDeque<Command>,
     ) {
+        use crate::transcription::remote_stream as rs;
+        if let Some(out) = rs::run_worker_stream(id, partials, commands, &self.stalled, next) {
+            if let rs::RemoteWorkerOutcome::Fallback(fb) = out {
+                self.offline(fb.clip, fb.offline, Source::Fallback(fb.reason), fb.started, fb.job);
+            }
+            return;
+        }
         let options = self
             .model()
             .and_then(|model| model.stream_options().cloned());

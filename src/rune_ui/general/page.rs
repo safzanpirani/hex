@@ -27,6 +27,7 @@ pub(in crate::rune_ui) fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     if !application.is_empty() {
         content = content.child(section(p, "application", tr("Application"), application));
     }
+    content = content.child(crate::rune_ui::remote::stt_section(ui, p, layer));
     scroll_body(p.k, "scroll", content)
 }
 
