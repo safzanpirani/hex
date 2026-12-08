@@ -1,6 +1,37 @@
-# Personal Fork of Hex
+# Hex with remote speech-to-text and cleanup
 
-This fork of [anomalyco/hex](https://github.com/anomalyco/hex) lives on branch `feat/remote-endpoints` and adds optional remote speech-to-text and remote cleanup endpoints while keeping Hex's local models and local fallback intact.
+This fork of [anomalyco/hex](https://github.com/anomalyco/hex) (branch `feat/remote-endpoints`) lets
+Hex send dictation to a speech-to-text server and a cleanup model on another machine, so a laptop
+records and pastes while a desktop GPU does the work. Hex's local models stay installed and take
+over within about a second whenever the server is unreachable, slow, returns nothing, or the
+language is not English.
+
+The matching server is [stream-asr](https://github.com/safzanpirani/stream-asr) (streaming
+Parakeet over WebSocket plus an OpenAI-style batch endpoint). For cleanup, any OpenAI-compatible
+chat endpoint works; [Superwhisper's S1-mini](https://huggingface.co/superwhisper/s1-mini-GGUF)
+under llama.cpp has a dedicated provider.
+
+## Quick setup
+
+With stream-asr and llama.cpp (serving S1-mini) on a machine reachable over Tailscale at
+`100.101.102.103`:
+
+```sh
+hex settings set remote_transcription.stream_url ws://100.101.102.103:8096/v1/stream
+hex settings set remote_transcription.allow_plaintext true
+hex settings set remote_transcription.enabled true
+
+P=dictation_processing.default_mode.post_processing
+hex settings set $P.provider s1_mini
+hex settings set $P.remote.base_url http://100.101.102.103:8093/v1
+hex settings set $P.remote.model s1-mini
+hex settings set $P.remote.allow_plaintext true
+hex settings set $P.enabled true
+```
+
+The same settings are in the Settings window under **General › Remote speech-to-text** and
+**Output › Remote cleanup**. Plain `ws://`/`http://` is accepted only to loopback and Tailscale
+addresses; anything else needs `wss://`/`https://`.
 
 ## What this fork adds
 
@@ -94,11 +125,11 @@ Because almost all new logic lives in the six new modules above, rebasing only t
 
 ## Building and installing
 
-### Checks and unit tests (via offbox / Linux build host)
+### Checks and unit tests (on a Linux build host)
 
 ```sh
 python3 scripts/code-shape.py --check
-offbox run --on spc -- 'mbx clippy --locked --bin hex --all-targets -- -D warnings && mbx test --locked --bin hex -- remote ws_client control::settings dictation::modes::output dictation::processor transcription::engine rune_ui::accessibility_tests'
+cargo clippy --locked --bin hex --all-targets -- -D warnings && cargo test --locked --bin hex -- remote ws_client control::settings dictation::modes::output dictation::processor transcription::engine rune_ui::accessibility_tests
 ```
 
 ### Building the macOS `.app` bundle (on macOS with Xcode SDK)

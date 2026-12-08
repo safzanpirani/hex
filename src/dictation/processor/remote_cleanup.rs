@@ -565,7 +565,7 @@ mod tests {
             let (headers, body) = read_http(&mut sock);
             let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
             *captured_server.lock().unwrap() = Some((headers, json));
-            let reply = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Push to server-pc with comfyui and next.js."}}]}"#;
+            let reply = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Push to build-box with comfyui and next.js."}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
                 reply.len()
@@ -596,7 +596,7 @@ mod tests {
             PostProcessingProvider::S1Mini,
             &settings,
             "ignored for s1-mini",
-            "um push to ampere no wait server-pc with comfyui and next.js",
+            "um push to staging no wait build-box with comfyui and next.js",
             Duration::from_secs(5),
             &AtomicBool::new(false),
             &vocab,
@@ -606,7 +606,7 @@ mod tests {
         assert!(obs.fallback.is_none());
         assert_eq!(
             outcome,
-            CleanupOutcome::Text("Push to server-pc with ComfyUI and Next.js.".into())
+            CleanupOutcome::Text("Push to build-box with ComfyUI and Next.js.".into())
         );
 
         let (headers, req) = captured.lock().unwrap().take().unwrap();
@@ -624,7 +624,7 @@ mod tests {
         assert_eq!(req["messages"][1]["role"], "user");
         assert_eq!(
             req["messages"][1]["content"],
-            "[Styling: semi-formal] [Structure: prose] [Context: general]\num push to ampere no wait server-pc with comfyui and next.js"
+            "[Styling: semi-formal] [Structure: prose] [Context: general]\num push to staging no wait build-box with comfyui and next.js"
         );
     }
 
@@ -766,7 +766,7 @@ mod tests {
         let seen_inputs = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_server = seen_inputs.clone();
         let server = thread::spawn(move || {
-            for reply_text in ["Push to server-pc.", "", ""] {
+            for reply_text in ["Push to build-box.", "", ""] {
                 let (mut sock, _) = listener.accept().unwrap();
                 let (_, body) = read_http(&mut sock);
                 let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -793,8 +793,8 @@ mod tests {
             default_mode: DictationMode {
                 name: "Global".into(),
                 replacements: vec![TextReplacement {
-                    matched_phrase: "server PC".into(),
-                    output: "server-pc".into(),
+                    matched_phrase: "build box".into(),
+                    output: "build-box".into(),
                 }],
                 post_processing: DictationPostProcessing {
                     enabled: true,
@@ -816,7 +816,7 @@ mod tests {
 
         // 1. Normal dictation: replacements applied after cleanup, marked remote_generated
         let cleaned = profiles.process_cancellable(
-            "um push to server PC",
+            "um push to build box",
             "en",
             &ctx,
             &cancelled,
@@ -824,7 +824,7 @@ mod tests {
         );
         assert!(!cleaned.nothing);
         assert!(cleaned.remote_generated);
-        assert_eq!(cleaned.text, "Push to server-pc.");
+        assert_eq!(cleaned.text, "Push to build-box.");
 
         // 2. Genuine filler-only input -> nothing=true
         let empty =
@@ -845,10 +845,10 @@ mod tests {
         assert_eq!(fallback.text, "keep this sentence");
 
         server.join().unwrap();
-        // Verify deterministic replacement (`server PC` -> `server-pc`) was already in corrected input!
+        // Verify deterministic replacement (`build box` -> `build-box`) was already in corrected input!
         let inputs = seen_inputs.lock().unwrap();
         assert!(
-            inputs[0].contains("server-pc"),
+            inputs[0].contains("build-box"),
             "expected corrected input to preserve deterministic local corrections, got: {}",
             inputs[0]
         );

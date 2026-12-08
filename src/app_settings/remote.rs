@@ -51,9 +51,9 @@ impl RemoteTranscriptionMode {
 pub struct RemoteTranscriptionSettings {
     pub enabled: bool,
     pub mode: RemoteTranscriptionMode,
-    /// WebSocket URL for `stream` mode (e.g. `ws://100.64.204.3:8096/v1/stream`).
+    /// WebSocket URL for `stream` mode (e.g. `ws://100.101.102.103:8096/v1/stream`).
     pub stream_url: Option<String>,
-    /// OpenAI-compatible API base URL for `openai` mode (e.g. `http://100.64.204.3:8094/v1`).
+    /// OpenAI-compatible API base URL for `openai` mode (e.g. `http://100.101.102.103:8094/v1`).
     pub base_url: Option<String>,
     /// Model name sent as multipart `model` in `openai` mode.
     pub model: Option<String>,
@@ -260,7 +260,7 @@ impl S1Context {
 #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct RemoteCleanupSettings {
-    /// Base URL for OpenAI-compatible chat completions (e.g. `http://100.64.204.3:8093/v1`).
+    /// Base URL for OpenAI-compatible chat completions (e.g. `http://100.101.102.103:8093/v1`).
     pub base_url: Option<String>,
     /// Model identifier; for `s1_mini`, defaults to `"s1-mini"` when unset.
     pub model: Option<String>,
@@ -640,8 +640,8 @@ mod tests {
     fn plaintext_policy_requires_opt_in_and_scopes_to_tailscale_or_loopback() {
         assert!(validate_ws_url("ws://127.0.0.1:8096/v1/stream", false).is_err());
         assert!(validate_ws_url("ws://127.0.0.1:8096/v1/stream", true).is_ok());
-        assert!(validate_remote_http_url("http://100.64.204.3:8094/v1", false).is_err());
-        assert!(validate_remote_http_url("http://100.64.204.3:8094/v1", true).is_ok());
+        assert!(validate_remote_http_url("http://100.101.102.103:8094/v1", false).is_err());
+        assert!(validate_remote_http_url("http://100.101.102.103:8094/v1", true).is_ok());
         assert!(validate_remote_http_url("https://api.example.com/v1", false).is_ok());
 
         // Loopback
@@ -716,7 +716,7 @@ mod tests {
         assert!(!proxy_addrs.is_empty());
         let lan_target: ureq::http::Uri = "http://192.168.1.10:8094/v1".parse().unwrap();
         assert!(plaintext.resolve(&lan_target, &config, timeout).is_err());
-        let tailscale_target: ureq::http::Uri = "http://100.64.204.3:8094/v1".parse().unwrap();
+        let tailscale_target: ureq::http::Uri = "http://100.101.102.103:8094/v1".parse().unwrap();
         assert!(
             plaintext
                 .resolve(&tailscale_target, &config, timeout)
