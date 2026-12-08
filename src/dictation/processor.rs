@@ -745,7 +745,6 @@ impl Profiles {
                 &profile.remote,
                 &profile.prompt,
                 &corrected,
-                transcript,
                 profile.deadline,
                 cancelled,
                 &merged_vocab,

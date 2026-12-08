@@ -110,22 +110,56 @@ pub(crate) fn s1_user_message(settings: &RemoteCleanupSettings, transcript: &str
     )
 }
 
-/// Returns true only when local evidence confirms `text` consists exclusively
-/// of hesitation/filler tokens, punctuation, or whitespace.
-pub(crate) fn is_filler_only(text: &str) -> bool {
-    let stripped = crate::dictation::filler_words::apply(text);
-    for raw_token in stripped.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-') {
-        let token = raw_token
-            .trim_matches(|c: char| !c.is_alphanumeric())
-            .to_ascii_lowercase();
-        if token.is_empty() {
-            continue;
-        }
-        if !EXTRA_FILLER_TOKENS.contains(&token.as_str()) {
+fn is_hesitation_punct(c: char) -> bool {
+    matches!(c, '.' | ',' | '!' | '?' | '…')
+}
+
+fn is_extra_filler_token(raw: &str) -> bool {
+    // Match lowercase or Title-case hesitations only, matching `filler_words`
+    // so acronyms like "ER" or "MM" count as content.
+    if raw.chars().skip(1).any(char::is_uppercase) {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    EXTRA_FILLER_TOKENS.contains(&lower.as_str())
+}
+
+/// Returns true only when local evidence confirms `corrected` consists
+/// exclusively of hesitation/filler words (with optional sentence/clause
+/// hesitation punctuation or spaces). Digits, symbols (such as `#` from
+/// spoken "hash sign"), and non-filler words all count as content.
+pub(crate) fn is_filler_only(corrected: &str) -> bool {
+    if corrected.chars().all(|c| c == ' ' || c == '\t') {
+        return true;
+    }
+    let stripped = crate::dictation::filler_words::apply(corrected);
+    let removed_filler = stripped != corrected;
+    let mut saw_extra_filler = false;
+    let mut token = String::new();
+    for c in stripped.chars() {
+        if c.is_alphabetic() {
+            token.push(c);
+        } else if c.is_whitespace() || is_hesitation_punct(c) {
+            if !token.is_empty() {
+                if !is_extra_filler_token(&token) {
+                    return false;
+                }
+                saw_extra_filler = true;
+                token.clear();
+            }
+        } else {
+            // Digits, symbols (`#`, `@`, `_`, `-`, `/`, `;`, `:`, `$`, ...),
+            // quotes, emoji, etc. count as content, never filler.
             return false;
         }
     }
-    true
+    if !token.is_empty() {
+        if !is_extra_filler_token(&token) {
+            return false;
+        }
+        saw_extra_filler = true;
+    }
+    removed_filler || saw_extra_filler
 }
 
 /// Whether a recorded `ProcessingObservation` came from a successful remote
@@ -149,7 +183,6 @@ pub(crate) fn run(
     settings: &RemoteCleanupSettings,
     mode_prompt: &str,
     corrected_input: &str,
-    raw_transcript: &str,
     deadline: Duration,
     cancelled: &AtomicBool,
     vocabulary: &[VocabularyEntry],
@@ -194,7 +227,7 @@ pub(crate) fn run(
                 );
             }
             let trimmed = raw_reply.trim();
-            let filler_only = is_filler_only(raw_transcript) || is_filler_only(corrected_input);
+            let filler_only = is_filler_only(corrected_input);
             if trimmed.is_empty() {
                 if filler_only {
                     tracing::info!(
@@ -564,7 +597,6 @@ mod tests {
             &settings,
             "ignored for s1-mini",
             "um push to ampere no wait server-pc with comfyui and next.js",
-            "um push to ampere no wait server-pc with comfyui and next.js",
             Duration::from_secs(5),
             &AtomicBool::new(false),
             &vocab,
@@ -613,7 +645,6 @@ mod tests {
             &settings,
             "",
             "um, uh...",
-            "um, uh...",
             Duration::from_secs(5),
             &AtomicBool::new(false),
             &[],
@@ -636,7 +667,6 @@ mod tests {
             PostProcessingProvider::S1Mini,
             &settings,
             "",
-            "Send the quarterly report to Alice.",
             "Send the quarterly report to Alice.",
             Duration::from_secs(5),
             &AtomicBool::new(false),
@@ -681,7 +711,6 @@ mod tests {
                 &settings,
                 "",
                 "um uh",
-                "um uh",
                 Duration::from_secs(5),
                 &AtomicBool::new(false),
                 &[],
@@ -713,7 +742,6 @@ mod tests {
             PostProcessingProvider::S1Mini,
             &settings,
             "",
-            "hello world",
             "hello world",
             Duration::from_secs(5),
             &AtomicBool::new(false),
@@ -926,5 +954,144 @@ mod tests {
         let twice = crate::dictation::vocabulary::apply_post_cleanup(&once, &vocab);
         assert_eq!(once, "Send bar with ComfyUI and Next.js.");
         assert_eq!(twice, once);
+    }
+
+    #[test]
+    fn filler_only_uses_corrected_text_and_counts_symbols_and_digits_as_content() {
+        use crate::app_settings::{
+            DictationMode, DictationPostProcessing, DictationProcessingSettings,
+        };
+        use crate::dictation::context::ContextSnapshot;
+        use crate::dictation::processor::{DictationLabs, Profiles, Source};
+
+        assert!(is_filler_only(""));
+        assert!(is_filler_only("   "));
+        assert!(is_filler_only("um, uh..."));
+        assert!(is_filler_only("Um."));
+        assert!(is_filler_only("hmm?"));
+        assert!(is_filler_only("um, mhm!"));
+
+        for content in [
+            "#",
+            "um #",
+            "@",
+            "_",
+            "-",
+            "/",
+            ",",
+            "42",
+            "um 0",
+            "uh-huh",
+            "ER",
+            "\n",
+        ] {
+            assert!(
+                !is_filler_only(content),
+                "expected content, not filler: {content:?}"
+            );
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_inputs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_server = seen_inputs.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (_, body) = read_http(&mut sock);
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                seen_server
+                    .lock()
+                    .unwrap()
+                    .push(req["messages"][1]["content"].as_str().unwrap().to_owned());
+                let reply = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":""}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+                    reply.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let settings = DictationProcessingSettings {
+            default_mode: DictationMode {
+                name: "Global".into(),
+                replacements: vec![TextReplacement {
+                    matched_phrase: "um".into(),
+                    output: "important".into(),
+                }],
+                post_processing: DictationPostProcessing {
+                    enabled: true,
+                    provider: PostProcessingProvider::S1Mini,
+                    remote: RemoteCleanupSettings {
+                        base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                        allow_plaintext: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            modes: Vec::new(),
+        };
+        let profiles = Profiles::from_settings(&settings);
+        let ctx = ContextSnapshot::default();
+        let cancelled = AtomicBool::new(false);
+        let labs = DictationLabs {
+            spoken_symbols: true,
+            ..Default::default()
+        };
+
+        // 1. Spoken "hash sign" -> corrected "#" must fall back to "#", not Empty.
+        let hash = profiles.process_cancellable_inner(
+            "hash sign",
+            "en",
+            &ctx,
+            &cancelled,
+            Source::Dictation,
+            None,
+            true,
+            labs,
+        );
+        assert!(!hash.nothing);
+        assert!(!hash.remote_generated);
+        assert_eq!(hash.text, "#");
+
+        // 2. Raw "um" rewritten by user replacement to "important" must check
+        //    corrected text ("important"), not raw text ("um"), and fall back.
+        let replaced = profiles.process_cancellable_inner(
+            "um",
+            "en",
+            &ctx,
+            &cancelled,
+            Source::Dictation,
+            None,
+            true,
+            labs,
+        );
+        assert!(!replaced.nothing);
+        assert!(!replaced.remote_generated);
+        assert_eq!(replaced.text, "important");
+
+        // 3. Filler + digit ("uh 42") counts digit as content -> falls back.
+        let digit = profiles.process_cancellable_inner(
+            "uh 42",
+            "en",
+            &ctx,
+            &cancelled,
+            Source::Dictation,
+            None,
+            true,
+            labs,
+        );
+        assert!(!digit.nothing);
+        assert!(!digit.remote_generated);
+        assert_eq!(digit.text, "uh 42");
+
+        server.join().unwrap();
+        let inputs = seen_inputs.lock().unwrap();
+        assert!(inputs[0].ends_with("\n#"), "got: {}", inputs[0]);
+        assert!(inputs[1].ends_with("\nimportant"), "got: {}", inputs[1]);
+        assert!(inputs[2].ends_with("\nuh 42"), "got: {}", inputs[2]);
     }
 }
