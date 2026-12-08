@@ -98,12 +98,20 @@ pub(crate) fn f32_to_pcm16le(samples: &[f32]) -> Vec<u8> {
     out
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum EndState {
+    #[default]
+    NotSent,
+    Writing,
+    Sent,
+}
+
 #[derive(Default)]
 struct SharedState {
     ready: bool,
     utterance_id: Option<String>,
     queued: bool,
-    end_sent: bool,
+    end_state: EndState,
     release_deadline: Option<Instant>,
     partial: Partial,
     last_revision: Option<u64>,
@@ -434,7 +442,6 @@ impl StreamFeed for RemoteStream {
                 self.finalize_timeout
             };
             let deadline = Instant::now() + timeout;
-            state.end_sent = true;
             state.release_deadline = Some(deadline);
             deadline
         };
@@ -675,12 +682,25 @@ fn spawn_writer(
                         utterance_id,
                         deadline,
                     } => {
+                        {
+                            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if state.closed || state.error.is_some() {
+                                break;
+                            }
+                            state.end_state = EndState::Writing;
+                        }
                         let frame = serde_json::json!({
                             "type": "end",
                             "utterance_id": utterance_id,
                         })
                         .to_string();
-                        writer.send_text_until(&frame, deadline, &stop)
+                        let res = writer.send_text_until(&frame, deadline, &stop);
+                        if res.is_ok() {
+                            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            state.end_state = EndState::Sent;
+                            condvar.notify_all();
+                        }
+                        res
                     }
                     Outbound::CloseAck { code, deadline } => {
                         let _ = writer.send_close_code_until(code, deadline, &stop);
@@ -923,7 +943,17 @@ fn handle_server_event(
             if !state.ready || state.utterance_id.as_deref() != event.utterance_id.as_deref() {
                 return false;
             }
-            if !state.end_sent {
+            while state.end_state == EndState::Writing
+                && !state.closed
+                && state.error.is_none()
+                && !stop.load(Ordering::Acquire)
+            {
+                let (next, _) = condvar
+                    .wait_timeout(state, READER_POLL)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+            }
+            if state.end_state != EndState::Sent {
                 state
                     .error
                     .get_or_insert_with(|| "remote ASR sent premature final before end".into());
@@ -1708,6 +1738,107 @@ mod tests {
 
         hold_conn1.store(false, Ordering::Release);
         worker.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_premature_final_while_pcm_still_queued_after_finalize() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let send_early_final = Arc::new(AtomicBool::new(false));
+        let hold_open = Arc::new(AtomicBool::new(true));
+        let send_for_server = send_early_final.clone();
+        let hold_for_server = hold_open.clone();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = handshake_server(&mut sock);
+            let _ = read_client_frame(&mut sock); // start
+            send_server_text(&mut sock, &ready_v2("utt-premature-queued", false));
+            // Never read the queued PCM or `end`; wait until finalize() has
+            // enqueued `End`, then send an early matching `final`.
+            while !send_for_server.load(Ordering::Acquire) && hold_for_server.load(Ordering::Acquire)
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if send_for_server.load(Ordering::Acquire) {
+                send_server_text(
+                    &mut sock,
+                    r#"{"type":"final","utterance_id":"utt-premature-queued","text":"truncated early"}"#,
+                );
+            }
+            while hold_for_server.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let mut stream = RemoteStream::connect_with_timeouts(
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
+            true,
+            None,
+            "en",
+            &[],
+            None,
+            CancelToken::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        // Saturate the TCP send buffer while leaving free slots in the outbound
+        // channel so Outbound::End enqueues behind queued PCM frames.
+        let chunk = vec![0.1_f32; 3_500];
+        let chunk_bytes = chunk.len() * 2;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut stuck_checks = 0_u8;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out filling TCP send buffer for test"
+            );
+            let queued = stream.queued_audio_bytes.load(Ordering::Acquire);
+            if queued < (MAX_QUEUED_CHUNKS / 2) * chunk_bytes {
+                stream.feed(&chunk).unwrap();
+                stuck_checks = 0;
+                continue;
+            }
+            let before = queued;
+            thread::sleep(Duration::from_millis(2));
+            let after = stream.queued_audio_bytes.load(Ordering::Acquire);
+            if after >= before {
+                stuck_checks += 1;
+                if stuck_checks >= 10 {
+                    break;
+                }
+            } else {
+                stuck_checks = 0;
+            }
+        }
+
+        let shared = stream.shared.clone();
+        let trigger = send_early_final.clone();
+        let watcher = thread::spawn(move || {
+            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < wait_deadline {
+                if shared
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .release_deadline
+                    .is_some()
+                {
+                    trigger.store(true, Ordering::Release);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let err = stream.finalize().unwrap_err();
+        assert!(err.contains("premature final"), "got: {err}");
+        drop(stream);
+        hold_open.store(false, Ordering::Release);
+        watcher.join().unwrap();
         server.join().unwrap();
     }
 }
