@@ -922,13 +922,11 @@ fn handle_server_event(
             if state.utterance_id.as_deref() != event.utterance_id.as_deref() {
                 return false;
             }
-            if let (Some(rev), Some(last)) = (event.revision, state.last_revision)
-                && rev <= last
-            {
-                return false;
-            }
-            if let Some(rev) = event.revision {
-                state.last_revision = Some(rev);
+            match (event.revision, state.last_revision) {
+                (Some(rev), Some(last)) if rev <= last => return false,
+                (None, Some(_)) => return false,
+                (Some(rev), _) => state.last_revision = Some(rev),
+                (None, None) => {}
             }
             state.partial = next.clone();
             // Reader exclusively owns remote partial publication, serialized
@@ -1839,6 +1837,90 @@ mod tests {
         drop(stream);
         hold_open.store(false, Ordering::Release);
         watcher.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn unnumbered_partial_does_not_overwrite_newer_numbered_revision() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = handshake_server(&mut sock);
+            let _ = read_client_frame(&mut sock); // start
+            send_server_text(&mut sock, &ready_v2("utt-norev", false));
+            let _ = read_client_frame(&mut sock); // audio
+
+            // Unnumbered partial before any numbered revision is allowed.
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","utterance_id":"utt-norev","text":"initial","committed":"initial","tentative":""}"#,
+            );
+            // Numbered partial advances last_revision to 4.
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","utterance_id":"utt-norev","text":"hello there","committed":"hello","tentative":" there","revision":4}"#,
+            );
+            // Subsequent unnumbered partial must NOT overwrite revision 4.
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","utterance_id":"utt-norev","text":"stale no rev","committed":"stale","tentative":" no rev"}"#,
+            );
+            // Another numbered partial (revision 5) still advances cleanly.
+            let _ = read_client_frame(&mut sock); // second audio acts as barrier
+            send_server_text(
+                &mut sock,
+                r#"{"type":"partial","utterance_id":"utt-norev","text":"hello there friend","committed":"hello there","tentative":" friend","revision":5}"#,
+            );
+            let _ = read_client_frame(&mut sock); // end
+            send_server_text(
+                &mut sock,
+                r#"{"type":"final","utterance_id":"utt-norev","text":"Hello there friend."}"#,
+            );
+        });
+
+        let partials = Partials::default();
+        let mut stream = RemoteStream::connect_with_timeouts(
+            &format!("ws://127.0.0.1:{port}/v1/stream"),
+            true,
+            None,
+            "en",
+            &[],
+            Some(partials.clone()),
+            CancelToken::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+        stream.feed(&vec![0.1_f32; 160]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while partials.latest().as_ref().map(|p| p.stable.as_str()) != Some("hello")
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Give the reader time to process the unnumbered partial that follows rev 4.
+        thread::sleep(Duration::from_millis(50));
+        let shown = partials.latest().unwrap();
+        assert_eq!(shown.stable, "hello");
+        assert_eq!(shown.tentative, " there");
+        assert_eq!(stream.partial(), shown);
+
+        // Trigger revision 5 and verify newer numbered partials still advance.
+        stream.feed(&vec![0.1_f32; 160]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while partials.latest().as_ref().map(|p| p.stable.as_str()) != Some("hello there")
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let updated = partials.latest().unwrap();
+        assert_eq!(updated.stable, "hello there");
+        assert_eq!(updated.tentative, " friend");
+
+        assert_eq!(stream.finalize().unwrap(), "Hello there friend.");
+        drop(stream);
         server.join().unwrap();
     }
 }
