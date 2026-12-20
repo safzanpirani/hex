@@ -219,9 +219,9 @@ shortcut is on (`disabled`), because its Ctrl+V would become Ctrl+Shift+V. It
 sends Ctrl+A and Ctrl+C, so it is not meant for terminals. While a capture
 records or finishes, it answers done but the listener drops the job.
 
-`transcribe <file>` prints a recording's transcript to stdout with the
-selected dictation model, or the one `--model` names; `--language` picks a
-language the model supports. It reads WAV, AIFF, CAF, FLAC, MP3, Ogg (Vorbis
+`transcribe <file>` prints a recording's transcript to stdout. `--language`
+picks a language the selected dictation model supports. It reads WAV, AIFF,
+CAF, FLAC, MP3, Ogg (Vorbis
 and Opus), WebM/Matroska audio, and MP4/M4A/MOV audio (AAC-LC, HE-AAC, ALAC),
 from audio files or a video's soundtrack, decoded in this process with no
 external tool. The file is opened and its first audio decoded before anything
@@ -230,8 +230,16 @@ recording of any length is decoded and sent in pieces of at most 30 seconds,
 so Hex holds about one piece rather than the whole file; the pieces' text is
 joined with one space.
 
-Each piece goes to the local API's `POST /transcriptions` with that model
-named. With Hex running, that is the app's own API: a piece that short runs
+In [this fork](../FORK.md#quick-setup), enabling remote speech also enables it
+for files. Hex sends each piece to the configured WebSocket or HTTP endpoint.
+If a piece fails or returns blank text, Hex starts the whole file again locally.
+Pass `--model <id>` to keep the audio local even when remote speech is on.
+`transcribe` skips cleanup, including S1-mini. To test cleanup, use
+`hex dictation start`, speak, then run `hex dictation stop --print`.
+
+For local transcription each piece goes to the local API's `POST /transcriptions`
+with the selected or explicitly named model. With Hex running, that is the app's
+own API: a piece that short runs
 on Hex's dictation engine when it already holds that model, so no second copy
 loads and dictation can run between pieces. With Hex stopped, the command
 starts its own `hex service --embedded` (the TypeScript SDK's direct child),

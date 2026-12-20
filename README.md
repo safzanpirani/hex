@@ -1,17 +1,16 @@
 # Hex
 
-> **This fork** adds remote speech-to-text and cleanup with local fallback. See [FORK.md](FORK.md) and the matching server, [stream-asr](https://github.com/safzanpirani/stream-asr).
+> This branch adds optional remote dictation and cleanup to [Hex 3.9.1](https://github.com/anomalyco/hex/releases/tag/v3.9.1). [Build the fork](FORK.md#building-and-installing) to use these settings. The upstream downloads below do not include them.
 
 <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-built-with-g-dark-20.svg"><img alt="Built with OpenCode" src="https://opencode.ai/brand/badges/opencode-built-with-g-light-20.svg" height="20" /></picture></a>
 
-Hex is local voice dictation for Mac, Windows and Linux. Hold a key, speak, and
-it pastes.
+Hex takes dictation on Mac, Windows and Linux. Hold a key, speak, and let go to paste.
 
 ## How it works
 
 - hold the shortcut, speak, then let go
-- Hex transcribes on your device and pastes into whatever app you're in
-- the first run downloads a speech model; after that nothing leaves your machine
+- Hex downloads a speech model on first run and transcribes on your device by default
+- if you enable [remote speech or cleanup](FORK.md#quick-setup), Hex sends audio to the speech server or text to the cleanup server. You can enable either one independently
 - experimental features live in Labs, at the bottom of the sidebar
 
 ## What it does
@@ -22,8 +21,8 @@ it pastes.
 - Option-Shift-V pastes the last dictation again (Ctrl-Alt-V on Windows and Linux)
 - History keeps your dictations, searchable, for 7 days by default
 - Output runs every dictation through steps you choose (word replacements,
-  built-in cleanups, your own scripts, an optional OpenCode rewrite), with
-  different steps per app or website
+  built-in cleanups, your own scripts, an optional OpenCode or remote rewrite),
+  with different steps per app or website
 - Vocabulary is one list of names Hex should know; Whisper and Qwen3-ASR read
   it while transcribing, Parakeet models read it with Labs › Vocabulary help
   on, and the OpenCode rewrite uses it
@@ -163,11 +162,10 @@ Output and History:
 
 ## Speech models
 
-Hex downloads one model the first time it runs and transcribes with it on your
-machine from then on. On an English system that's Parakeet Unified English: it
-writes while you talk, so the text is ready when you let go. Other languages
-start with the model recommended for them. That model also serves meetings and
-`hex transcribe`.
+Hex keeps a local model for offline dictation, meetings and fallback. On an English
+system that's Parakeet Unified English. It writes while you talk. Other languages
+start with the model recommended for them. `hex transcribe` follows your remote
+speech settings unless you pass `--model` to use a local model.
 
 Settings' picker offers more, among others:
 
