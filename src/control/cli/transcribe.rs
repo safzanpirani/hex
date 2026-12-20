@@ -61,10 +61,20 @@ fn transcribe(
             );
         }
     };
+    let explicit_model = model.is_some();
     let (mut pieces, selection) = match prepare_job(&settings, file, model, language) {
         Ok(job) => job,
         Err(reply) => return reply,
     };
+    if !explicit_model
+        && let Some(Ok(text)) = crate::transcription::remote_http::try_transcribe_cli(
+            &settings,
+            file,
+            &selection.language,
+        )
+    {
+        return joined(vec![text]);
+    }
     let endpoint = match embedded::endpoint() {
         Ok(endpoint) => endpoint,
         Err(message) => return ControlReply::error("unavailable", message),

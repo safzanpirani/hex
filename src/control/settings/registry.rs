@@ -54,6 +54,8 @@ pub(super) struct Key {
     pub(super) kind: Kind,
     /// `none` clears it.
     pub(super) optional: bool,
+    /// Write-only secret: masked in `list` and `get`.
+    pub(super) secret: bool,
     /// Why it can't be set here, if it can't.
     pub(super) read_only: Option<&'static str>,
     /// Takes effect only in dev builds: stable keeps the value but reports
@@ -67,6 +69,7 @@ const fn key(key: &'static str, kind: Kind, about: &'static str) -> Key {
         key,
         kind,
         optional: false,
+        secret: false,
         read_only: None,
         dev_build: false,
         about,
@@ -77,6 +80,13 @@ const fn optional(name: &'static str, kind: Kind, about: &'static str) -> Key {
     Key {
         optional: true,
         ..key(name, kind, about)
+    }
+}
+
+const fn secret_optional(name: &'static str, kind: Kind, about: &'static str) -> Key {
+    Key {
+        secret: true,
+        ..optional(name, kind, about)
     }
 }
 
@@ -281,6 +291,51 @@ pub(super) const KEYS: &[Key] = &[
         MODEL_CHANGE,
     ),
     key(
+        "remote_transcription.enabled",
+        Kind::Bool,
+        "Use a remote speech-to-text endpoint instead of local transcription, with automatic local fallback; off by default",
+    ),
+    key(
+        "remote_transcription.mode",
+        Kind::Choice(&["stream", "openai"]),
+        "Remote speech-to-text transport: stream (real-time WebSocket) or openai (batch HTTP at key release)",
+    ),
+    optional(
+        "remote_transcription.stream_url",
+        Kind::Text,
+        "WebSocket URL for remote streaming speech-to-text (ws://host:port)",
+    ),
+    optional(
+        "remote_transcription.base_url",
+        Kind::Text,
+        "OpenAI-compatible base URL for remote batch speech-to-text (POST <base>/audio/transcriptions)",
+    ),
+    optional(
+        "remote_transcription.model",
+        Kind::Text,
+        "Model name sent to the remote OpenAI-compatible speech-to-text endpoint",
+    ),
+    secret_optional(
+        "remote_transcription.api_key",
+        Kind::Text,
+        "Optional write-only bearer key for remote speech-to-text (masked in listings; prefer remote_transcription.api_key_file)",
+    ),
+    optional(
+        "remote_transcription.api_key_file",
+        Kind::Path,
+        "Recommended path to a small regular file containing the bearer token for remote speech-to-text",
+    ),
+    key(
+        "remote_transcription.allow_plaintext",
+        Kind::Bool,
+        "Allow plaintext ws:// or http:// remote speech-to-text endpoints on Tailscale (100.64.0.0/10) or loopback only; off by default",
+    ),
+    key(
+        "remote_transcription.send_vocabulary",
+        Kind::Bool,
+        "Send Hex's vocabulary terms to the remote speech-to-text endpoint; on by default",
+    ),
+    key(
         "chinese_script",
         Kind::Choice(&["simplified", "traditional_tw", "traditional_hk"]),
         "How Chinese dictation writes characters: simplified (the default), \
@@ -321,6 +376,66 @@ pub(super) const KEYS: &[Key] = &[
         "dictation_processing.default_mode",
         Kind::Json,
         "The Global mode: replacements, transformations, and rewriting",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.enabled",
+        Kind::Bool,
+        "Enable the Global mode's rewrite / remote cleanup step",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.provider",
+        Kind::Choice(&["opencode", "openai", "s1_mini"]),
+        "Global mode rewrite backend: opencode, openai (OpenAI-compatible chat), or s1_mini (Superwhisper S1-mini)",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.prompt",
+        Kind::Text,
+        "System prompt for Global mode rewriting (OpenCode and OpenAI-compatible providers)",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.deadline_seconds",
+        Kind::Integer { min: 1, max: 300 },
+        "Seconds to wait for Global mode rewrite / remote cleanup before falling back",
+    ),
+    optional(
+        "dictation_processing.default_mode.post_processing.remote.base_url",
+        Kind::Text,
+        "Base URL for Global mode's OpenAI-compatible or S1-mini chat cleanup endpoint",
+    ),
+    optional(
+        "dictation_processing.default_mode.post_processing.remote.model",
+        Kind::Text,
+        "Model name for Global mode's remote cleanup endpoint (defaults to s1-mini for s1_mini provider)",
+    ),
+    secret_optional(
+        "dictation_processing.default_mode.post_processing.remote.api_key",
+        Kind::Text,
+        "Optional write-only bearer key for Global mode's remote cleanup endpoint (masked in listings; prefer api_key_file)",
+    ),
+    optional(
+        "dictation_processing.default_mode.post_processing.remote.api_key_file",
+        Kind::Path,
+        "Recommended path to a small regular file containing the bearer token for Global mode's remote cleanup",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.remote.allow_plaintext",
+        Kind::Bool,
+        "Allow plaintext http:// remote cleanup endpoints on Tailscale (100.64.0.0/10) or loopback only; off by default",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.remote.s1_styling",
+        Kind::Choice(&["casual", "semi_casual", "semi_formal", "formal"]),
+        "S1-mini styling control for Global mode: casual, semi_casual, semi_formal (default), or formal",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.remote.s1_structure",
+        Kind::Choice(&["prose", "lists"]),
+        "S1-mini structure control for Global mode: prose (default) or lists",
+    ),
+    key(
+        "dictation_processing.default_mode.post_processing.remote.s1_context",
+        Kind::Choice(&["general", "email"]),
+        "S1-mini context control for Global mode: general (default) or email",
     ),
     key(
         "dictation_processing.modes",

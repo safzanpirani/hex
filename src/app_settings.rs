@@ -27,6 +27,7 @@ mod meeting_folder;
 mod meetings;
 mod microphone_key;
 mod persistence;
+mod remote;
 mod screenshots;
 #[cfg(target_os = "linux")]
 pub(crate) use persistence::LaunchLoad;
@@ -52,6 +53,7 @@ pub use meeting_folder::default_meeting_output_folder;
 pub use meetings::*;
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use microphone_key::{MicrophoneKey, MicrophoneKeyTap};
+pub use remote::*;
 #[allow(unused_imports)]
 #[cfg(test)]
 pub use screenshots::SCREENSHOT_HISTORY_DAYS;
@@ -381,6 +383,7 @@ pub struct AppSettings {
     pub terminal_paste_hotkey: Option<HotkeyBinding>,
     pub show_dock_icon: bool,
     pub transcription: TranscriptionSelection,
+    pub remote_transcription: RemoteTranscriptionSettings,
     pub chinese_script: ChineseScript,
     #[serde(default = "chinese::default_cjk_spacing")]
     pub cjk_spacing: bool,
@@ -552,6 +555,7 @@ impl Default for AppSettings {
             terminal_paste_hotkey: None,
             show_dock_icon: true,
             transcription: default_transcription(),
+            remote_transcription: RemoteTranscriptionSettings::default(),
             chinese_script: ChineseScript::default(),
             cjk_spacing: chinese::default_cjk_spacing(),
             clean_up_what_i_say: dictation_defaults::default_clean_up_what_i_say(),
@@ -914,6 +918,7 @@ impl AppSettings {
         MEETINGS_ENABLED.store(self.meetings.available(), Ordering::Release);
         crate::meeting::watcher::wake();
         crate::labs::apply(&self.labs);
+        remote::apply_remote_transcription(&self.remote_transcription);
         #[cfg(target_os = "macos")]
         crate::translate::configure(self);
         screenshots::apply_screenshots(self);
@@ -1029,15 +1034,8 @@ impl AppSettings {
         if self.text_replacements.is_empty() {
             return;
         }
-        if self
-            .dictation_processing
-            .default_mode
-            .replacements
-            .is_empty()
-        {
-            self.dictation_processing.default_mode.replacements = self.text_replacements.clone();
-        }
-        for mode in &mut self.dictation_processing.modes {
+        let processing = &mut self.dictation_processing;
+        for mode in std::iter::once(&mut processing.default_mode).chain(&mut processing.modes) {
             if mode.replacements.is_empty() {
                 mode.replacements = self.text_replacements.clone();
             }

@@ -16,7 +16,7 @@ pub(crate) mod pause_casing;
 mod pause_chunks;
 mod pause_seams;
 mod slot;
-mod streaming;
+pub(in crate::transcription) mod streaming;
 mod yielding;
 
 pub(crate) use held_model::{
@@ -237,7 +237,7 @@ impl Partials {
         true
     }
 
-    fn latest(&self) -> Option<Partial> {
+    pub(in crate::transcription) fn latest(&self) -> Option<Partial> {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -264,11 +264,13 @@ pub(crate) struct Job {
 }
 
 impl Job {
-    fn start(&self) {
+    pub(in crate::transcription) fn start(&self) {
         let _ = self.reply.send(Reply::Started);
     }
-
-    fn finish(self, result: Result<Transcribed, String>) {
+    pub(in crate::transcription) fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+    pub(in crate::transcription) fn finish(self, result: Result<Transcribed, String>) {
         let _ = self.reply.send(Reply::Done(result));
     }
 }
@@ -295,11 +297,10 @@ pub struct Transcribed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     Stream,
-    /// Completed pause-separated chunks decoded offline during capture, joined
-    /// with the final tail chunk at release.
+    RemoteStream,
+    RemoteHttp,
     Chunked,
     Offline,
-    /// The stream could not be used; the reason is logged with the result.
     Fallback(String),
 }
 
@@ -307,6 +308,8 @@ impl Source {
     pub fn label(&self) -> &str {
         match self {
             Self::Stream => "stream",
+            Self::RemoteStream => "remote-stream",
+            Self::RemoteHttp => "remote-http",
             Self::Chunked => "chunked",
             Self::Offline => "offline",
             Self::Fallback(_) => "fallback",
@@ -620,17 +623,19 @@ impl TranscriptionEngine {
     }
 
     fn begin_where(&self, head_ignored: usize, forced: bool) -> Option<LiveStream> {
-        if !self.streams() {
+        let remote = crate::transcription::remote_stream::active();
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if !remote && !held.streams() {
             return None;
         }
         let partials = (self.live_text)().then(Partials::default);
-        let held = self.held.lock().unwrap_or_else(|error| error.into_inner());
         let skip = held.skips_stream_without_live_text();
-        let streams_terms = held
-            .selection()
-            .is_some_and(|s| crate::dictation::vocabulary::streams_terms_for(s.model));
+        let streams_terms = !remote
+            && held
+                .selection()
+                .is_some_and(|s| crate::dictation::vocabulary::streams_terms_for(s.model));
         drop(held);
-        if !forced && partials.is_none() && skip {
+        if !remote && !forced && partials.is_none() && skip {
             return None;
         }
         let screen_terms = if streams_terms {
@@ -667,6 +672,9 @@ impl TranscriptionEngine {
     /// parked). Sends zero commands until a long dictation crosses a natural
     /// pause, so short dictations take the single-clip path untouched.
     pub fn begin_pause_chunks(&self) -> Option<PauseChunks> {
+        (!crate::transcription::remote_stream::active()
+            && !crate::transcription::remote_http::active())
+        .then_some(())?;
         let selection = self.held_selection()?;
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
         Some(PauseChunks::new(
@@ -705,10 +713,8 @@ impl TranscriptionEngine {
 
     /// Whether the loaded model (or parked model) can stream on its device.
     pub(crate) fn streams(&self) -> bool {
-        self.held
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .streams()
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        crate::transcription::remote_stream::active() || held.streams()
     }
 
     /// Finishes a capture with its complete 16 kHz clip. Without a stream,
@@ -726,9 +732,6 @@ impl TranscriptionEngine {
             pause_chunks,
             clip,
             Box::new(|model, clip| {
-                // Labs › Skip long pauses, asked as the run starts, then
-                // padding that follows the cut rather than being trimmed by
-                // a trailing pause (#1629).
                 let clip =
                     padded_whole_clip(clip, crate::labs::skip_pauses(), Some(model.model_id()));
                 model
@@ -758,6 +761,7 @@ impl TranscriptionEngine {
         clip: Vec<f32>,
         offline: Offline,
     ) -> Result<PendingTranscript> {
+        let stream = stream.filter(|_| !crate::transcription::remote_http::active());
         let (stream, stream_cancel, punctuates_downstream) = match stream {
             Some(mut stream) => {
                 stream.finished = true;
@@ -822,7 +826,9 @@ impl TranscriptionEngine {
             chunk_cancel,
             stalled: self.stalled.clone(),
             job,
-            stream_finish: self.deadlines.stream_finish,
+            stream_finish: crate::transcription::remote_stream::finish_deadline(
+                self.deadlines.stream_finish,
+            ),
         })
     }
 
@@ -1105,7 +1111,7 @@ struct Worker {
 }
 
 /// How a live stream ended inside the worker.
-enum StreamEnd {
+pub(in crate::transcription) enum StreamEnd {
     /// A finish for this stream: the final text, or why the stream is unusable.
     Finished {
         result: Result<String, String>,
@@ -1202,12 +1208,7 @@ impl Worker {
                     };
                     self.dictating.store(true, Ordering::Release);
                     crate::dictation::vocabulary::for_dictation(|| {
-                        if let Some(finish) = pause_chunks {
-                            self.run_chunked_finish(finish, clip, offline, job);
-                        } else {
-                            self.chunk_cache = None;
-                            self.run_offline(clip, offline, source, job);
-                        }
+                        self.finish_dictation(pause_chunks, clip, offline, source, job);
                     });
                     self.dictating.store(false, Ordering::Release);
                 }
@@ -1388,6 +1389,18 @@ impl Worker {
         commands: &Receiver<Command>,
         next: &mut VecDeque<Command>,
     ) {
+        self.running.enter(cancel);
+        if let Some(ended) = crate::transcription::remote_stream::try_run_worker_stream(
+            id,
+            cancel,
+            partials,
+            commands,
+            &self.stalled,
+            next,
+        ) {
+            self.settle_stream_end(ended, Source::RemoteStream, None, false, partials, next);
+            return;
+        }
         let options = self
             .model()
             .and_then(|model| model.stream_options().cloned());
@@ -1412,7 +1425,6 @@ impl Worker {
             }
             return;
         };
-        self.running.enter(cancel);
         let begun = Instant::now();
         let mut stats = FeedStats::default();
         let stalled = &self.stalled;
@@ -1444,53 +1456,32 @@ impl Worker {
             partials: changes,
             pauses_dropped_ms,
         } = stats;
+        let local_model = model_id(model);
         match ended {
-            Ok(StreamEnd::Finished {
-                result,
-                clip,
-                offline,
-                job,
-                started,
-                punctuates_downstream,
-            }) => {
-                tracing::info!(
-                    audio_ms = clip.len() / 16,
-                    stream_ms = begun.elapsed().as_millis(),
-                    feeds,
-                    feed_ms,
-                    partials = changes,
-                    pauses_dropped_ms,
-                    finish_ms = started.elapsed().as_millis(),
-                    "finished live stream"
+            Ok(ended) => {
+                if let StreamEnd::Finished {
+                    ref clip, started, ..
+                } = ended
+                {
+                    tracing::info!(
+                        audio_ms = clip.len() / 16,
+                        stream_ms = begun.elapsed().as_millis(),
+                        feeds,
+                        feed_ms,
+                        partials = changes,
+                        pauses_dropped_ms,
+                        finish_ms = started.elapsed().as_millis(),
+                        "finished live stream"
+                    );
+                }
+                self.settle_stream_end(
+                    ended,
+                    Source::Stream,
+                    local_model,
+                    closing_mark,
+                    partials,
+                    next,
                 );
-                let result = result
-                    .and_then(|text| check_closing_mark(text, closing_mark, punctuates_downstream));
-                match result {
-                    Ok(text) => job.finish(Ok(Transcribed {
-                        model: model_id(model),
-                        text,
-                        language: None,
-                        ocr_prompt: None,
-                        source: Source::Stream,
-                        finish_ms: started.elapsed().as_millis() as u64,
-                    })),
-                    Err(_) if job.cancel.is_cancelled() => {
-                        job.finish(Err("transcription was abandoned".into()));
-                    }
-                    Err(reason) => {
-                        tracing::warn!(%reason, "live stream unusable; transcribing the full clip");
-                        self.offline(clip, offline, Source::Fallback(reason), started, job);
-                    }
-                }
-            }
-            Ok(StreamEnd::Cancelled) | Ok(StreamEnd::Disconnected) => {}
-            Ok(StreamEnd::Interrupted(command)) => {
-                // The capture goes on without its stream (a model switch):
-                // its text stops, so the plate hides.
-                if let Some(partials) = partials {
-                    partials.publish(Partial::default());
-                }
-                next.push_back(command);
             }
             Err(error) => tracing::warn!(%error, "could not begin a live stream"),
         }
@@ -1571,9 +1562,100 @@ mod tests {
     #[test]
     fn source_labels_distinguish_fallbacks() {
         assert_eq!(Source::Stream.label(), "stream");
+        assert_eq!(Source::RemoteStream.label(), "remote-stream");
+        assert_eq!(Source::RemoteHttp.label(), "remote-http");
         assert_eq!(Source::Chunked.label(), "chunked");
         assert_eq!(Source::Offline.label(), "offline");
         assert_eq!(Source::Fallback("x".into()).label(), "fallback");
+        assert!(Source::RemoteStream.is_remote());
+        assert!(Source::RemoteHttp.is_remote());
+        assert!(!Source::Offline.is_remote());
+    }
+
+    #[test]
+    fn remote_http_finishes_complete_clip_without_needing_local_model() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0_usize;
+            while let Ok(n) = sock.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers = String::from_utf8_lossy(&raw[..end]);
+                    content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            let json = r#"{"text":"Transcribed without local model."}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                json.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let previous = crate::app_settings::remote_transcription();
+        crate::app_settings::apply_remote_transcription(
+            &crate::app_settings::RemoteTranscriptionSettings {
+                enabled: true,
+                mode: crate::app_settings::RemoteTranscriptionMode::Openai,
+                base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                model: Some("fluid-speech-pro".into()),
+                allow_plaintext: true,
+                send_vocabulary: false,
+                ..Default::default()
+            },
+        );
+
+        let engine = TranscriptionEngine::start_parked(
+            crate::transcription::models::TranscriptionSelection {
+                language: "zz".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let clip = vec![0.1_f32; 3_200];
+        let result = engine
+            .finish_with(
+                None,
+                clip,
+                Box::new(|_, _| panic!("local offline callback must not run when HTTP succeeds")),
+            )
+            .unwrap()
+            .wait();
+        crate::app_settings::apply_remote_transcription(&previous);
+        server.join().unwrap();
+
+        let transcribed = result.unwrap();
+        assert_eq!(transcribed.source, Source::RemoteHttp);
+        assert_eq!(transcribed.text, "Transcribed without local model.");
     }
 
     #[test]

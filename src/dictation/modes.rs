@@ -131,7 +131,9 @@ pub(crate) fn uses_page(settings: &DictationProcessingSettings) -> bool {
         || std::iter::once(&settings.default_mode)
             .chain(&settings.modes)
             .any(|mode| {
-                mode.post_processing.enabled
+                (mode.post_processing.enabled
+                    && mode.post_processing.provider
+                        == crate::app_settings::PostProcessingProvider::Opencode)
                     || mode
                         .transformations
                         .iter()

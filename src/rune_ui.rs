@@ -96,6 +96,7 @@ mod picker;
 mod platform;
 mod platform_settings;
 mod practice;
+mod remote;
 mod scenes;
 #[cfg(hex_capture)]
 mod scrawl;
@@ -585,6 +586,7 @@ pub(crate) struct Ui {
     capture_folder: Option<crate::desktop::file_dialog::Pending>,
     modes: modes::ModesPane,
     output: output::OutputPane,
+    remote: remote::RemoteEditor,
     picker: picker::Picker,
     /// Speech models already on this computer, and choosing one.
     found: found::FoundState,
@@ -615,14 +617,6 @@ pub(crate) struct Ui {
     /// The person asked for an update check (the footer or the menu bar),
     /// so the footer says how it went.
     update_asked: bool,
-}
-
-/// Which of the window's text editors hold unsaved typing.
-#[derive(Clone, Copy, Debug)]
-struct Drafts {
-    modes: bool,
-    vocabulary: bool,
-    labs: labs::LabDrafts,
 }
 
 impl Ui {
@@ -688,6 +682,7 @@ impl Ui {
 
     fn with(settings: AppSettings, service: Service) -> Self {
         let modes = modes::ModesPane::new(&settings);
+        let remote = remote::RemoteEditor::new(&settings);
         let vocabulary = vocabulary::VocabularyEditor::new(&settings.vocabulary);
         let mut meetings = meetings::MeetingsPane::default();
         meetings
@@ -743,6 +738,7 @@ impl Ui {
             capture_folder: None,
             modes,
             output: output::OutputPane::default(),
+            remote,
             picker: picker::Picker::default(),
             found: found::FoundState::default(),
             explainer: explainer::Explainer::default(),
@@ -861,6 +857,7 @@ impl Ui {
         );
         self.settings = candidate;
         self.modes.committed(&self.settings);
+        self.remote.committed(&self.settings);
         self.vocabulary.committed();
         self.draft_since = None;
         self.settings_changed();
@@ -885,6 +882,7 @@ impl Ui {
     fn drafted_inner(&self, check_all: bool) -> AppSettings {
         let mut candidate = self.settings.clone();
         self.modes.project(&mut candidate);
+        self.remote.project(&mut candidate);
         if (check_all || self.vocabulary.drafts_dirty)
             && !self.vocabulary.matches_saved(&self.settings.vocabulary)
         {
@@ -895,19 +893,6 @@ impl Ui {
             candidate.labs.meeting_radar_terms = terms;
         }
         candidate
-    }
-
-    /// Which editors hold typing the saved settings don't have yet.
-    fn drafts(&self) -> Drafts {
-        let settings = &self.settings;
-        let mut modes = settings.clone();
-        self.modes.project(&mut modes);
-        Drafts {
-            modes: modes.dictation_processing != settings.dictation_processing,
-            vocabulary: self.vocabulary.drafts_dirty
-                && !self.vocabulary.matches_saved(&settings.vocabulary),
-            labs: self.lab_store.drafts(settings),
-        }
     }
 
     /// Saves text-field edits once typing pauses for [`DRAFT_DELAY`].
@@ -1088,20 +1073,29 @@ impl Ui {
         }
         let changed = service != self.settings;
         if changed {
-            let drafts = self.drafts();
-            self.modes.adopt(&service, drafts.modes);
+            let mut modes = self.settings.clone();
+            self.modes.project(&mut modes);
+            self.modes.adopt(
+                &service,
+                modes.dictation_processing != self.settings.dictation_processing,
+            );
+            self.remote
+                .adopt(&service, self.remote.dirty(&self.settings));
             if service.dictation_processing != self.settings.dictation_processing {
                 self.open = None;
             }
-            if !drafts.vocabulary && service.vocabulary != self.settings.vocabulary {
+            let vocabulary_draft = self.vocabulary.drafts_dirty
+                && !self.vocabulary.matches_saved(&self.settings.vocabulary);
+            if !vocabulary_draft && service.vocabulary != self.settings.vocabulary {
                 self.vocabulary.reload(&service.vocabulary);
             }
             // A lab field follows its lab and its saved text: only a saved
             // text that actually changed may reset the field, so any other
             // external save leaves its focus and caret alone. A lab toggled
             // elsewhere resyncs it, dropping a stale draft.
+            let labs = self.lab_store.drafts(&self.settings);
             self.lab_store
-                .follow_saved(&self.settings.labs, &service.labs, drafts.labs);
+                .follow_saved(&self.settings.labs, &service.labs, labs);
             if !self
                 .meetings
                 .radar_terms

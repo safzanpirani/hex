@@ -53,15 +53,28 @@ fn with_tls(config: ureq::config::Config) -> ureq::Agent {
     )
 }
 
+/// An agent with a custom DNS resolver, using platform TLS and optional proxy.
+pub fn agent_with_resolver<R>(
+    proxy_url: Option<&str>,
+    resolver: R,
+    configure: impl FnOnce(Config) -> Config,
+) -> ureq::Agent
+where
+    R: ureq::unversioned::resolver::Resolver + 'static,
+{
+    let proxy = proxy_url.and_then(proxy_for);
+    ureq::Agent::with_parts(
+        configure(base().proxy(proxy)).build(),
+        ureq::unversioned::transport::DefaultConnector::new(),
+        resolver,
+    )
+}
+
 /// An agent that only connects to this computer: no proxy, and every name,
 /// redirects included, must resolve to loopback addresses alone
 /// ([`LoopbackResolver`]), checked on the addresses it then connects to.
 pub fn loopback_agent(configure: impl FnOnce(Config) -> Config) -> ureq::Agent {
-    ureq::Agent::with_parts(
-        configure(base().proxy(None)).build(),
-        ureq::unversioned::transport::DefaultConnector::new(),
-        LoopbackResolver,
-    )
+    agent_with_resolver(None, LoopbackResolver, configure)
 }
 
 fn base() -> Config {

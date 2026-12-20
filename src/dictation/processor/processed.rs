@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crate::app_settings::DictationStyle;
 use crate::dictation::context::ContextSnapshot;
 
 use super::{CUSTOM_TRANSFORMATIONS, Source};
@@ -14,11 +15,33 @@ pub struct Processed {
     /// quietly instead of failing on empty text. Never true for an ordinary
     /// empty output.
     pub nothing: bool,
+    /// Whether the final text was produced by a remote cleanup endpoint (blocks
+    /// unattended YOLO auto-submit without user review).
+    pub remote_generated: bool,
     pub observation: Option<ProcessingObservation>,
     pub transformations: Vec<String>,
 }
 
 pub type ProcessingObservation = crate::desktop::events::DictationProcessing;
+
+pub(super) fn with_style(
+    mut processed: Processed,
+    style: Option<DictationStyle>,
+    is_dictation: bool,
+    language: &str,
+    tech_terms: Option<&[String]>,
+) -> Processed {
+    processed.text =
+        crate::dictation::style::format_dictation(&processed.text, style, is_dictation, language);
+    // Verbatim keeps the model's words exactly as heard.
+    if let Some(terms) = tech_terms
+        && style != Some(DictationStyle::Verbatim)
+    {
+        processed.text =
+            crate::dictation::tech_words::apply_if(&processed.text, language, true, terms);
+    }
+    processed
+}
 
 impl Processed {
     /// `text` as heard, with no step run (Dictate without processing on the
@@ -28,6 +51,7 @@ impl Processed {
         Self {
             text: text.to_string(),
             nothing: false,
+            remote_generated: false,
             observation: None,
             transformations: Vec::new(),
         }

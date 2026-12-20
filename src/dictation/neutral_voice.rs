@@ -80,6 +80,7 @@ pub(crate) fn processed(
     Some(Processed {
         text,
         nothing: false,
+        remote_generated: false,
         observation,
         transformations: transformations.to_vec(),
     })

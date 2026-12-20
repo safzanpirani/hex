@@ -183,6 +183,7 @@ pub(in crate::rune_ui) fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
         }
     }
     content = content.children(agents);
+    content = content.child(crate::rune_ui::remote::stt_section(ui, p, layer));
     settings_body(p, "scroll", content)
 }
 

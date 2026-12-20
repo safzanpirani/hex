@@ -125,10 +125,15 @@ impl Drop for LiveStream {
 /// The clip is authoritative: a stream fed well past its trimmed end, or one
 /// that produced nothing, is reported unusable so the caller falls back.
 /// The live stream as the worker drives it.
-pub(super) trait StreamFeed {
+pub(in crate::transcription) trait StreamFeed {
     fn feed(&mut self, samples: &[f32]) -> Result<(), String>;
     fn finalize(&mut self) -> Result<String, String>;
     fn partial(&self) -> Partial;
+    /// Whether this stream owns live partial publication asynchronously (so
+    /// `drive_stream` does not re-publish `stream.partial()` after feeds).
+    fn publishes_partials(&self) -> bool {
+        false
+    }
     /// Raises the clip samples the opening check ignores. Only ever increases.
     fn raise_ignored_head(&mut self, _head: usize) {}
     /// Where the stream's text starts in the audio it heard, in milliseconds,
@@ -733,20 +738,20 @@ pub(super) fn whole_clip(clip: Vec<f32>, skip_pauses: bool) -> Vec<f32> {
 }
 
 #[derive(Default)]
-pub(super) struct FeedStats {
-    pub(super) feed_ms: u128,
-    pub(super) feeds: u32,
+pub(in crate::transcription) struct FeedStats {
+    pub(in crate::transcription) feed_ms: u128,
+    pub(in crate::transcription) feeds: u32,
     /// Changes of text published for live text.
-    pub(super) partials: u32,
+    pub(in crate::transcription) partials: u32,
     /// Pause audio the stream never heard.
-    pub(super) pauses_dropped_ms: usize,
+    pub(in crate::transcription) pauses_dropped_ms: usize,
 }
 
 /// Handles commands while stream `id` is open, publishing its text to
 /// `partials` after each feed when live text is on. Foreground work waits in
 /// `deferred` until the stream ends; background work is skipped; any other
 /// command interrupts the stream.
-pub(super) fn drive_stream(
+pub(in crate::transcription) fn drive_stream(
     id: u64,
     stream: &mut impl StreamFeed,
     commands: &Receiver<Command>,
@@ -768,7 +773,10 @@ pub(super) fn drive_stream(
                     let started = Instant::now();
                     match stream.feed(&samples) {
                         Ok(()) => {
-                            if partials.is_some_and(|partials| partials.publish(stream.partial())) {
+                            if !stream.publishes_partials()
+                                && partials
+                                    .is_some_and(|partials| partials.publish(stream.partial()))
+                            {
                                 stats.partials += 1;
                             }
                         }
@@ -878,6 +886,97 @@ pub(super) fn drive_yielding(
             other => {
                 yielding.close();
                 return Some(other);
+            }
+        }
+    }
+}
+
+impl Source {
+    /// Whether this transcript came from a remote STT endpoint rather than a local model.
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::RemoteStream | Self::RemoteHttp)
+    }
+}
+
+impl Worker {
+    /// Settles one finished, cancelled, or interrupted live stream (local or
+    /// remote) through the engine's single settlement and local-fallback path.
+    pub(super) fn settle_stream_end(
+        &mut self,
+        ended: StreamEnd,
+        source: Source,
+        model: Option<crate::transcription::models::TranscriptionModelId>,
+        closing_mark: bool,
+        partials: Option<&Partials>,
+        next: &mut VecDeque<Command>,
+    ) {
+        match ended {
+            StreamEnd::Finished {
+                result,
+                clip,
+                offline,
+                job,
+                started,
+                punctuates_downstream,
+            } => {
+                let result = result
+                    .and_then(|text| check_closing_mark(text, closing_mark, punctuates_downstream));
+                match result {
+                    Ok(text) => job.finish(Ok(Transcribed {
+                        model,
+                        text,
+                        language: None,
+                        ocr_prompt: None,
+                        source,
+                        finish_ms: started.elapsed().as_millis() as u64,
+                    })),
+                    Err(_) if job.is_cancelled() => {
+                        job.finish(Err("transcription was abandoned".into()));
+                    }
+                    Err(reason) => {
+                        tracing::warn!(%reason, "live stream unusable; transcribing the full clip");
+                        self.offline(clip, offline, Source::Fallback(reason), started, job);
+                    }
+                }
+            }
+            StreamEnd::Cancelled | StreamEnd::Disconnected => {}
+            StreamEnd::Interrupted(command) => {
+                if let Some(partials) = partials {
+                    partials.publish(Partial::default());
+                }
+                next.push_back(command);
+            }
+        }
+    }
+
+    pub(super) fn finish_dictation(
+        &mut self,
+        pause_chunks: Option<pause_chunks::PauseChunkFinish>,
+        clip: Vec<f32>,
+        offline: Offline,
+        source: Source,
+        job: Job,
+    ) {
+        use crate::transcription::remote_http::{HttpFinishOutcome, try_worker_finish};
+        match try_worker_finish(&clip, &self.stalled, job) {
+            HttpFinishOutcome::Done => self.chunk_cache = None,
+            HttpFinishOutcome::Fallback { job, started } => {
+                self.chunk_cache = None;
+                self.offline(
+                    clip,
+                    offline,
+                    Source::Fallback("remote HTTP transcription failed".into()),
+                    started,
+                    job,
+                );
+            }
+            HttpFinishOutcome::Inactive(job) => {
+                if let Some(finish) = pause_chunks {
+                    self.run_chunked_finish(finish, clip, offline, job);
+                } else {
+                    self.chunk_cache = None;
+                    self.run_offline(clip, offline, source, job);
+                }
             }
         }
     }

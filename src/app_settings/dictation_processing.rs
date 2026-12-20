@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{KeyboardModelChoice, TextReplacement};
+use super::{KeyboardModelChoice, PostProcessingProvider, RemoteCleanupSettings, TextReplacement};
 use crate::dictation::vocabulary::{VocabularyEntry, serialize_saved};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -70,6 +70,10 @@ pub struct DictationPostProcessing {
     /// value, always rewrites.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skip_under_words: u32,
+    #[serde(default)]
+    pub provider: PostProcessingProvider,
+    #[serde(default)]
+    pub remote: RemoteCleanupSettings,
 }
 
 fn is_zero(words: &u32) -> bool {
@@ -85,6 +89,8 @@ impl Default for DictationPostProcessing {
             variant: None,
             deadline_seconds: 30,
             skip_under_words: 0,
+            provider: PostProcessingProvider::default(),
+            remote: RemoteCleanupSettings::default(),
         }
     }
 }

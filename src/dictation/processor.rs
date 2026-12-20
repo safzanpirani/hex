@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use serde::{Deserialize, Serialize};
 
-use crate::app_settings::DictationStyle;
+use crate::app_settings::{DictationStyle, PostProcessingProvider, RemoteCleanupSettings};
 use crate::desktop::opencode_service::Service;
 use crate::dictation::context::{ContextSelector, ContextSnapshot};
 use crate::dictation::numbers::numbers_only;
@@ -14,9 +14,11 @@ use crate::dictation::vocabulary::VocabularyEntry;
 
 mod generation;
 mod processed;
+pub(crate) mod remote_cleanup;
 mod short_rewrite;
 mod voice_prompt;
 
+use self::processed::with_style;
 pub use self::processed::{Processed, ProcessingObservation};
 use self::voice_prompt::voice_prompt_processed;
 #[cfg(test)]
@@ -119,6 +121,8 @@ pub struct Profile {
     /// Dictations under this many words skip the rewrite while Labs › Paste
     /// short dictations fast is on; 0 never skips.
     skip_under_words: u32,
+    provider: PostProcessingProvider,
+    remote: RemoteCleanupSettings,
 }
 
 impl Profile {
@@ -136,6 +140,8 @@ impl Profile {
             neutral_voice: false,
             prompt_rewrite: false,
             skip_under_words: 0,
+            provider: PostProcessingProvider::Opencode,
+            remote: RemoteCleanupSettings::default(),
         }
     }
 
@@ -246,10 +252,14 @@ impl Profile {
         } else {
             transformations
         };
+        let locked = settings.provider == PostProcessingProvider::Opencode
+            && policy.locks(Lock::OpenCodeProcessing);
         let mut profile = Self::new(name, &settings.prompt)
-            .ai_enabled(settings.enabled && !policy.locks(Lock::OpenCodeProcessing))
+            .ai_enabled(settings.enabled && !locked)
             .replacements(replacements)
             .transformations(transformations);
+        profile.provider = settings.provider;
+        profile.remote = settings.remote.clone();
         if let Some((provider, model)) = settings
             .model
             .as_deref()
@@ -710,6 +720,7 @@ impl Profiles {
                 Processed {
                     text: outcome.text,
                     nothing: false,
+                    remote_generated: false,
                     observation: outcome.observation.or(tagged),
                     transformations: profile.transformations.clone(),
                 },
@@ -760,6 +771,7 @@ impl Profiles {
                 Processed {
                     text,
                     nothing: false,
+                    remote_generated: false,
                     // One step is recorded: the Apple Intelligence pass when
                     // it ran, else the tagger's.
                     observation: observation.or(tagged),
@@ -771,16 +783,18 @@ impl Profiles {
                 tech_terms,
             );
         }
-        let prompt = prompt(
-            profile,
-            &corrected,
-            context,
-            &crate::dictation::vocabulary::merged(
-                &profile.vocabulary,
-                &crate::dictation::vocabulary::entries(),
-            ),
-            source,
+        let merged_vocab = crate::dictation::vocabulary::merged(
+            &profile.vocabulary,
+            &crate::dictation::vocabulary::entries(),
         );
+        if profile.provider != PostProcessingProvider::Opencode {
+            let processed = remote_cleanup::process(profile, corrected, cancelled, &merged_vocab);
+            if processed.nothing {
+                return processed;
+            }
+            return with_style(processed, style, is_dictation, language, tech_terms);
+        }
+        let prompt = prompt(profile, &corrected, context, &merged_vocab, source);
         let (text, observation) = generate_observed(
             &prompt,
             profile.model.as_ref(),
@@ -809,6 +823,7 @@ impl Profiles {
             Processed {
                 text: text.unwrap_or(corrected),
                 nothing: false,
+                remote_generated: false,
                 observation: Some(observation),
                 transformations: profile.transformations.clone(),
             },
@@ -818,25 +833,6 @@ impl Profiles {
             tech_terms,
         )
     }
-}
-
-fn with_style(
-    mut processed: Processed,
-    style: Option<DictationStyle>,
-    is_dictation: bool,
-    language: &str,
-    tech_terms: Option<&[String]>,
-) -> Processed {
-    processed.text =
-        crate::dictation::style::format_dictation(&processed.text, style, is_dictation, language);
-    // Verbatim keeps the model's words exactly as heard.
-    if let Some(terms) = tech_terms
-        && style != Some(DictationStyle::Verbatim)
-    {
-        processed.text =
-            crate::dictation::tech_words::apply_if(&processed.text, language, true, terms);
-    }
-    processed
 }
 
 /// One generation's text and the model that wrote it, when Hex named one
@@ -2084,6 +2080,7 @@ mod tests {
         let processed = |_: ()| Processed {
             text: "open a p r for the api".into(),
             nothing: false,
+            remote_generated: false,
             observation: None,
             transformations: Vec::new(),
         };

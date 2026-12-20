@@ -540,6 +540,50 @@ pub(crate) fn correct_sounds_like(transcript: &mut transcribe_cpp::Transcript) {
     correct(transcript, &corrections);
 }
 
+/// Replaces each listed "sounds like" spelling in plain `text` with its term.
+pub(crate) fn correct_sounds_like_text(text: &str) -> String {
+    match sounds_like_corrections() {
+        Some(corrections) => corrections.phrases.replace(text),
+        None => text.to_owned(),
+    }
+}
+
+/// Only saved vocabulary may leave the device, never terms captured from the screen.
+pub(crate) fn remote_stream_terms() -> Vec<String> {
+    saved_transcription_entries()
+        .into_iter()
+        .take(MAX_BIASED_TERMS)
+        .map(|entry| entry.term)
+        .collect()
+}
+
+/// Restores canonical casing for mixed-case or punctuated vocabulary terms
+/// after a remote cleanup pass (idempotent; never re-runs phrase replacements).
+pub(crate) fn apply_post_cleanup(text: &str, entries: &[VocabularyEntry]) -> String {
+    if entries.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    let casing_rules: Vec<TextReplacement> = entries
+        .iter()
+        .filter_map(|entry| {
+            let term = entry.term.trim();
+            let has_distinct_casing = term.chars().any(char::is_uppercase)
+                || term
+                    .chars()
+                    .any(|c| !c.is_alphanumeric() && !c.is_whitespace());
+            (has_distinct_casing && spelling_is_usable(term)).then(|| TextReplacement {
+                matched_phrase: term.to_owned(),
+                output: term.to_owned(),
+            })
+        })
+        .collect();
+    if casing_rules.is_empty() {
+        text.to_owned()
+    } else {
+        ReplacementSet::new(&casing_rules).replace(text)
+    }
+}
+
 /// [`correct_sounds_like`] for an Apple Speech transcript, which takes no
 /// vocabulary: corrected only with Labs › Misheard as for every model on.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1001,6 +1045,10 @@ mod tests {
                 entry("OpenCode", &["open code"]),
                 entry("Qdrant", &[]),
             ]
+        );
+        assert_eq!(
+            for_dictation(|| for_capture(&terms, remote_stream_terms)),
+            ["StaleTerm", "OpenCode"]
         );
         // A later job, such as a local API request or a meeting, hears none.
         assert_eq!(

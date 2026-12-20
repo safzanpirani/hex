@@ -1,5 +1,7 @@
 # Hex
 
+> **This fork** adds remote speech-to-text and cleanup with local fallback. See [FORK.md](FORK.md) and the matching server, [stream-asr](https://github.com/safzanpirani/stream-asr).
+
 <a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-built-with-g-dark-20.svg"><img alt="Built with OpenCode" src="https://opencode.ai/brand/badges/opencode-built-with-g-light-20.svg" height="20" /></picture></a>
 
 Hex is local voice dictation for Mac, Windows and Linux. Hold a key, speak, and

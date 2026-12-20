@@ -123,6 +123,7 @@ pub(super) fn entries(ui: &Ui) -> Vec<Entry> {
             }
         }
     }
+    remote_settings(ui, &mut c);
     c.all.extend(labs::search_entries(ui).map(Entry::from));
     // With the dev pane off, the shortcuts lead to its Lab switch.
     #[cfg(all(target_os = "macos", hex_capture))]
@@ -476,6 +477,78 @@ fn output(ui: &Ui, c: &mut Catalog) {
         .about(tr("Replaces what you typed where it is"))
         .keywords("typed text transform shortcut hotkey keybind rewrite selection");
     }
+}
+
+fn remote_settings(ui: &Ui, c: &mut Catalog) {
+    use crate::app_settings::{PostProcessingProvider, RemoteTranscriptionMode};
+
+    let stt = &ui.settings.remote_transcription;
+    let mut speech = |key, title| {
+        c.add(
+            Pane::General,
+            key,
+            Some(tr("Remote speech-to-text")),
+            tr_both(title),
+        )
+        .keywords("remote transcription speech stt websocket openai");
+    };
+    speech("remote-stt-enabled", "Use remote speech-to-text");
+    if stt.enabled {
+        speech("remote-stt-mode-row", "Transport");
+        match stt.mode {
+            RemoteTranscriptionMode::Stream => speech("remote-stt-stream-url-row", "WebSocket URL"),
+            RemoteTranscriptionMode::Openai => {
+                speech("remote-stt-base-url-row", "Base URL");
+                speech("remote-stt-model-row", "Model");
+            }
+        }
+        speech("remote-stt-api-key-file-row", "Bearer key file");
+        speech("remote-stt-api-key-row", "Bearer key");
+        speech(
+            "remote-stt-allow-plaintext",
+            "Allow plaintext on Tailscale or localhost",
+        );
+        speech("remote-stt-send-vocab", "Send vocabulary");
+    }
+
+    let pp = &ui
+        .settings
+        .dictation_processing
+        .default_mode
+        .post_processing;
+    let mut cleanup = |key, title| {
+        c.add(
+            Pane::Output,
+            key,
+            Some(tr("Remote cleanup")),
+            tr_both(title),
+        )
+        .keywords("remote cleanup rewrite openai s1-mini");
+    };
+    cleanup("remote-cleanup-enabled", "Rewrite dictation");
+    if !pp.enabled {
+        return;
+    }
+    cleanup("remote-cleanup-provider-row", "Provider");
+    if pp.provider == PostProcessingProvider::Opencode {
+        return;
+    }
+    cleanup("remote-cleanup-base-url-row", "Base URL");
+    cleanup("remote-cleanup-model-row", "Model");
+    cleanup("remote-cleanup-api-key-file-row", "Bearer key file");
+    cleanup("remote-cleanup-api-key-row", "Bearer key");
+    cleanup(
+        "remote-cleanup-allow-plaintext",
+        "Allow plaintext on Tailscale or localhost",
+    );
+    if pp.provider == PostProcessingProvider::S1Mini {
+        cleanup("s1-styling-row", "Styling");
+        cleanup("s1-structure-row", "Structure");
+        cleanup("s1-context-row", "Context");
+    } else {
+        cleanup("remote-cleanup-prompt-row", "Prompt");
+    }
+    cleanup("remote-cleanup-deadline-row", "Deadline");
 }
 
 /// Dev's Modes pane (Labs › Modes editor): its settings rows.

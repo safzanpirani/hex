@@ -301,7 +301,9 @@ impl DictationWorker {
         // Labs › Free memory when idle parks a GGUF model at launch too:
         // the first dictation reloads it, so memory stays free until then.
         // Apple Speech holds no model of Hex's and stays loaded.
-        let parked = crate::labs::unload_idle().is_some()
+        let parked = (crate::labs::unload_idle().is_some()
+            || crate::transcription::remote_stream::active()
+            || crate::transcription::remote_http::active())
             && validate(&selection).is_ok_and(|definition| definition.runtime.is_gguf());
         let engine = if parked {
             TranscriptionEngine::start_parked(selection)
@@ -506,9 +508,10 @@ impl DictationWorker {
         let screen_terms = context.screen_terms.clone();
         let uses_terms = crate::dictation::vocabulary::uses_terms_for(selection.model);
         let streams_terms = crate::dictation::vocabulary::streams_terms_for(selection.model);
-        let mut stream = clip
-            .take_stream()
-            .filter(|stream| stream.reusable_for(&screen_terms, uses_terms, streams_terms));
+        let mut stream = clip.take_stream().filter(|stream| {
+            crate::transcription::remote_stream::active()
+                || stream.reusable_for(&screen_terms, uses_terms, streams_terms)
+        });
         if let Some(stream) = &mut stream {
             stream.set_punctuates_downstream(crate::dictation::cleanup::will_punctuate(
                 target.processes(),
@@ -857,7 +860,7 @@ fn run_processor_worker(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .recv();
-        let Ok(job) = job else { break };
+        let Ok(mut job) = job else { break };
         let mut processed = process_text::process_job_text(
             &job,
             crate::dictation::config::dictation_profiles,
@@ -892,6 +895,9 @@ fn run_processor_worker(
                     "dictation processing fell back to the previous pipeline output"
                 );
             }
+        }
+        if processed.remote_generated {
+            job.timings.send_gate = None;
         }
         if output
             .send(OutputJob::Completed {
@@ -953,6 +959,9 @@ fn run_inference_worker(
                 audio_ms,
                 "transcribed dictation"
             );
+            if transcribed.source.is_remote() {
+                job.send_gate = None;
+            }
             job.context.transcription_model = transcribed.model;
             job.context.heard_language = transcribed.language;
             ocr_prompt = transcribed.ocr_prompt;
