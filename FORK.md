@@ -1,6 +1,6 @@
 # Blood Hex with remote speech-to-text and cleanup
 
-version: 4.0.0-beta.6+fork
+version: 4.0.0-beta.6+fork.2
 
 This branch adds your own speech and cleanup servers to [Blood Hex](https://github.com/anomalyco/hex/tree/blood).
 Speech recognition and cleanup have separate switches, and both are off until you set an address.

@@ -327,7 +327,7 @@ priv fn draw_onb_note(mut fb: ui.engine.FrameBuffers, mut tb: Vec<u8>, v: OnbCan
     let m = onb_mark(fb)
     match note {
         .None => ()
-        .Voice => onb_foot(mut fb, mut tb, v, .Lock, "${f.brand} hears you on this computer. Your voice never leaves it.", "")
+        .Voice => onb_foot(mut fb, mut tb, v, .Lock, "${f.brand} hears you on this computer, unless you set a speech server.", "")
         .Mic => {
             let keys = onb_join_keys(f.labels, KeycapPlatform.current())
             let when = if f.verb == "Hold" { "while you hold" } else { "after you ${std.text.lower(f.verb)}" }

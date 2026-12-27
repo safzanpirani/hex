@@ -103,7 +103,7 @@ test "guide: every page says what it is for" {
     let tray = if std.os.macos() { "menu bar" } else { "system tray" }
     let start_when = if std.os.macos() { "when your Mac starts" } else { "when you sign in" }
     let pages: [(str, f32, str); 18] = [
-        ("onboarding", SETTLED, "Setting up Blood Hex|Downloading|English|speech model|8%|59 of 731 MB|Blood Hex hears you on this computer. Your voice never leaves it."),
+        ("onboarding", SETTLED, "Setting up Blood Hex|Downloading|English|speech model|8%|59 of 731 MB|Blood Hex hears you on this computer, unless you set a speech server."),
         ("onboarding-setup-failed", SETTLED, "Couldn't reach huggingface.co|Use a model file…|Try again|Continue without a model|Dictation won't work until you add a model in Settings."),
         ("onboarding-models", SETTLED, "Choose a speech model|Blood Hex found speech models already on this computer.|Recommended|On this computer|Continue"),
         ("onboarding-models-pick", SETTLED, "Downloading… 42%"),
