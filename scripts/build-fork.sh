@@ -26,6 +26,8 @@ fi
 VERSION="$(sed -nE 's/^version: *([^ ]+).*/\1/p' FORK.md | head -n 1)"
 "$ROOT/scripts/build.sh" --release --fast --unsigned --name Hex --id anomaly.hex --version "${VERSION:?FORK.md names no version}"
 APP="$ROOT/.build/unsigned/Hex.app"
+# Upstream says "Audio stays on this Mac", which a speech server makes untrue.
+plutil -replace NSMicrophoneUsageDescription -string "Hex uses your microphone to dictate text and to record your side of meetings. If you set a speech server, dictation audio goes there." "$APP/Contents/Info.plist"
 security unlock-keychain -p "$(cat "$DIR/password")" "$KEYCHAIN"
 SHA="$(security find-certificate -c "$NAME" -Z "$KEYCHAIN" | sed -n 's/^SHA-1 hash: //p')"
 sign() { codesign --force --timestamp=none --keychain "$KEYCHAIN" --sign "$SHA" "$@"; }
