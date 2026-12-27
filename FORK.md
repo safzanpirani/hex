@@ -26,8 +26,8 @@ Coming from the Rust fork, **Settings > Import from Hex 3** (or `scripts/ctl.sh 
 these addresses and choices. Inline API keys are not copied.
 
 The server can be left out: Parakeet and the built-in cleanup run on the Mac, and `cleanup_look casual`
-keeps the casual writing. On an M4 MacBook Air a sentence of 5 to 15 seconds then takes about 0.1 s after
-the release (`remote_speech 0`, `remote_cleanup 0`, `cleanup_enabled 1`, `cleanup_look casual`).
+keeps the casual writing. On an M4 MacBook Air speech takes 0.1 to 0.3 s and
+cleanup about 0.01 s; with the listening tail the text appears about 0.35 s after the release (`remote_speech 0`, `remote_cleanup 0`, `cleanup_enabled 1`, `cleanup_look casual`).
 
 Hex writes one line per step to its error output: `remote_speech ... final_ms`, `remote_cleanup ... ms`,
 or why a server was not used. Pasted text alone does not prove that a server answered.
