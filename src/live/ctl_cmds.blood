@@ -152,8 +152,7 @@ priv fn ctl_set_setting(
         app.history.stop_phrase_text = canon.clone()
         app.settings.stop_detector.reset()
     } else if remote_key_spec(key) is .Some {
-        app.remote.settings = load_remote_settings(mut db)
-        app.remote.refused_url = ""
+        remote_reload_settings(mut app, mut db)
         sync_live_preview_mode(mut app)
     } else if labs_set_setting_runtime(mut app, key, canon) {
         ()

@@ -764,7 +764,7 @@ priv fn sync_live_hex_import_preview(
         refresh_history_state(mut app.history, mut db, app.settings.typing_wpm)
     }
     if preview.remote.len() > 0 {
-        app.remote.settings = load_remote_settings(mut db)
+        remote_reload_settings(mut app, mut db)
         sync_live_preview_mode(mut app)
     }
     let swap_warn = false

@@ -65,6 +65,13 @@ pub struct LiveRemote {
     refused_url: str = ""
 }
 
+/// Takes over changed settings. What was cleaned ahead under the old ones no longer counts.
+priv fn remote_reload_settings(mut app: LiveRuntime, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    app.remote.settings = load_remote_settings(mut db)
+    app.remote.refused_url = ""
+    app.remote.ahead.forget()
+}
+
 /// The bearer token from a small file; empty when none is set. `.Err` never holds file contents.
 priv fn remote_token(settings: RemoteSettings, key: str) -> Result<str, str> needs { std.sys.Fs } {
     let path = settings.get(key)
@@ -200,19 +207,27 @@ priv fn flush_live_remote(mut app: LiveRuntime, now_ns: u64) needs { hex_net.Rem
     if app.remote.upload_wanted != 0 {
         let want = app.remote.upload_wanted
         app.remote.upload_wanted = 0
-        if !remote_start_upload(mut app, want, true, now_ns) { app.remote.upload = .Some(RemoteUpload { gen: want, http: 0, started_ns: now_ns, with_terms: false }) }
+        // The take may have been cancelled in the tick that asked for it.
+        if want != app.machine.gen || !app.machine.waiting_offline { return }
+        if !remote_start_upload(mut app, want, true, now_ns, now_ns) { app.remote.upload = .Some(RemoteUpload { gen: want, http: 0, started_ns: now_ns, with_terms: false }) }
     }
 }
 
-priv fn remote_start_upload(mut app: LiveRuntime, gen: u64, with_terms: bool, now_ns: u64) -> bool needs { hex_net.RemoteHttp, std.sys.Fs } {
+/// A second try gets what is left of the time since `started_ns`.
+priv fn remote_start_upload(mut app: LiveRuntime, gen: u64, with_terms: bool, started_ns: u64, now_ns: u64) -> bool needs { hex_net.RemoteHttp, std.sys.Fs } {
     let tok = remote_token(app.remote.settings, "remote_speech_key_file").ok() ?? return false
     let pcm = app.audio.captured_16k.view_of()
     let terms = if with_terms { std.text.join(remote_vocabulary(app), ", ") } else { "" }
     let body = remote_upload_body(pcm, app.remote.settings.get("remote_speech_model"), terms)
-    // Three seconds and a twentieth of the recording's length.
-    let http = host_remote_post(remote_join_url(app.remote.settings.get("remote_speech_url"), "audio/transcriptions"), tok, "multipart/form-data; boundary=${REMOTE_BOUNDARY}", body.view_of(), 3_000 + pcm.len() / 320)
+    // Three seconds and a twentieth of the recording's length, at most a minute.
+    let most = 3_000 + pcm.len() / 320
+    let deadline_ns = started_ns + (if most < 60_000 { most } else { 60_000 }) * NS_PER_MS
+    if deadline_ns <= now_ns + NS_PER_MS { return false }
+    let http = host_remote_post(remote_join_url(app.remote.settings.get("remote_speech_url"), "audio/transcriptions"), tok, "multipart/form-data; boundary=${REMOTE_BOUNDARY}", body.view_of(), (deadline_ns - now_ns) / NS_PER_MS)
     if http == 0 { return false }
-    app.remote.upload = .Some(RemoteUpload { gen, http, started_ns: now_ns, with_terms: terms.len() > 0 })
+    // A long recording may take longer than a local decode is allowed to.
+    if app.machine.finalize_deadline_ns < deadline_ns + 250 * NS_PER_MS { app.machine.finalize_deadline_ns = deadline_ns + 250 * NS_PER_MS }
+    app.remote.upload = .Some(RemoteUpload { gen, http, started_ns, with_terms: terms.len() > 0 })
     true
 }
 
@@ -309,7 +324,7 @@ priv fn remote_poll_upload(mut app: LiveRuntime, now_ns: u64, mut events: Vec<Ev
         }
         .Done { status, body } => {
             // Some servers know neither the prompt nor its length limit.
-            if up.with_terms && (status == 400 || status == 422) && remote_start_upload(mut app, up.gen, false, now_ns) { return }
+            if up.with_terms && (status == 400 || status == 422) && remote_start_upload(mut app, up.gen, false, up.started_ns, now_ns) { return }
             if status >= 200 && status < 300 {
                 let raw: [u8] = body
                 text = (try std.json.Cursor.new(raw).str_or("text", "")).ok() ?? ""
@@ -344,19 +359,29 @@ priv fn remote_mode_cleans(app: LiveRuntime, page_url: str) -> bool {
     (!mi.matched || mi.cleanup_enabled) && !(mi.style is .Verbatim)
 }
 
+/// The same for a take still recorded, whose target may change. False until the page address is known:
+/// the mode for that page may send nothing.
+priv fn remote_target_cleans(mut app: LiveRuntime) -> bool needs { hex_host.PasteHost } {
+    if app.hud.target_url_tok != 0 {
+        app.hud.target_url = host_ax_url_poll(app.hud.target_url_tok) ?? return false
+        app.hud.target_url_tok = 0
+    }
+    remote_mode_cleans(app, app.hud.target_url)
+}
+
 priv fn remote_post_chat(settings: RemoteSettings, body: str, timeout_ms: u64) -> u64 needs { hex_net.RemoteHttp, std.sys.Fs } {
     let tok = remote_token(settings, "remote_cleanup_key_file").ok() ?? return 0
     host_remote_post_json(remote_join_url(settings.get("remote_cleanup_url"), "chat/completions"), tok, body, timeout_ms)
 }
 
 /// Cleans the committed words while the take is still recorded.
-priv fn remote_step_ahead(mut app: LiveRuntime, now_ns: u64) needs { hex_net.RemoteHttp, std.sys.Fs, std.sys.Stdio } {
+priv fn remote_step_ahead(mut app: LiveRuntime, now_ns: u64) needs { hex_host.PasteHost, hex_net.RemoteHttp, std.sys.Fs, std.sys.Stdio } {
     let recording = app.machine.phase is .Recording || app.machine.phase is .ReleaseTail
     if app.remote.ahead.gen != app.machine.gen || !app.machine.is_active() {
         if app.remote.ahead.http != 0 { host_remote_post_cancel(app.remote.ahead.http) }
         if app.remote.ahead.gen != 0 { app.remote.ahead = RemoteAhead {} }
         if !recording || app.remote.gen == 0 || app.remote.gen != app.machine.gen { return }
-        if !app.remote.settings.cleans_ahead() || app.remote.refused_url == app.remote.settings.get("remote_cleanup_url") || !remote_mode_cleans(app, app.hud.target_url) { return }
+        if !app.remote.settings.cleans_ahead() || app.remote.refused_url == app.remote.settings.get("remote_cleanup_url") { return }
         app.remote.ahead = RemoteAhead { gen: app.machine.gen }
     }
     if app.remote.ahead.http != 0 {
@@ -382,7 +407,7 @@ priv fn remote_step_ahead(mut app: LiveRuntime, now_ns: u64) needs { hex_net.Rem
             }
         }
     }
-    if !recording || app.remote.ahead.stopped { return }
+    if !recording || app.remote.ahead.stopped || !remote_target_cleans(mut app) { return }
     let heard = app.remote.ahead.listen(app.remote.stable, now_ns)
     if heard == AheadHeard.Nothing { return }
     let text = remote_cleanup_input(app.remote.stable, app.machine.replacements.view_of())

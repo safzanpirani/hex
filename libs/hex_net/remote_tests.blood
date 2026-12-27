@@ -239,7 +239,10 @@ priv fn dictate(how: FakeServer) -> (str, str, u64)
 
 test "remote speech: a dictation arrives whole, and every failure is reported once" {
     provide { std.sys.Host, std.sys.Threads.Live, WakeNoop, RemoteSpeechLive } {
+        let began = std.sys.Clock.now()
         assert (try dictate(.Works)).ok() == .Some(("final", "Hello world.", 3200u64))
+        // Audio from before `ready` goes out with it, not at the next wake.
+        assert std.sys.Clock.now() - began < 700_000_000
         assert (try dictate(.Drops)).ok() == .Some(("failed", "the server closed the connection", 3200u64))
         let t0 = std.sys.Clock.now()
         assert (try dictate(.Silent)).ok() == .Some(("failed", "the server did not answer in time", 0u64))
@@ -258,6 +261,17 @@ test "remote speech: a dictation arrives whole, and every failure is reported on
 test "remote http: answers arrive, and a newer request replaces a running one" {
     provide { std.sys.Host, std.sys.Threads.Live, WakeNoop, RemoteHttpLive } {
         assert (try post_to_fake()).ok() == .Some(true)
+    }
+}
+
+test "remote http: a machine that never answers is given up after three seconds" {
+    provide { std.sys.Host, std.sys.Threads.Live, WakeNoop, RemoteHttpLive } {
+        // macOS drops what is sent to an unassigned loopback address; Linux refuses it at once.
+        let url = remote_url_parse("http://127.0.0.2:1/", "http").ok() ?? return assert false
+        let id = RemoteHttp.submit(url, "", "application/json", [], 30_000)
+        let dl = deadline_after_ns(5_000_000_000)
+        while remaining_ns(dl) > 0 && RemoteHttp.poll(id) is .Pending { sleep_ms(5) }
+        assert remaining_ns(dl) > 0
     }
 }
 

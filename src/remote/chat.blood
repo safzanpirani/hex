@@ -151,11 +151,17 @@ priv fn chat_stream_step(data: str, mut out: str, mut unsure: Vec<Unsure>) -> Re
 priv fn remote_plain_words(text: str) -> Vec<str> {
     let out: Vec<str> = []
     let start: u64 = 0
-    for i in 0..(text.len() + 1) {
-        if i < text.len() && (std.text.is_ascii_alnum(text.byte(i)) || text.byte(i) >= 0x80) { continue }
-        if i > start { out.push(std.text.lower(text[start..i])) }
-        start = i + 1
+    let i: u64 = 0
+    while i < text.len() {
+        let end = i + std.text.scalar_len(text.byte(i))
+        let cp = std.text.scalar_at(text, i)
+        if !bpe_is_letter(cp) && !bpe_is_number(cp) {
+            if i > start { out.push(std.text.lower(text[start..i])) }
+            start = end
+        }
+        i = end
     }
+    if text.len() > start { out.push(std.text.lower(text[start..text.len()])) }
     out
 }
 

@@ -145,11 +145,12 @@ test "chat: a streamed answer keeps the places the model was unsure of" {
 test "remote text rules: hesitations, take-backs and kept style" {
     assert remote_filler_only("Um, uh...") && remote_filler_only("") && remote_filler_only("Hmm")
     assert !remote_filler_only("ER") && !remote_filler_only("um 4") && !remote_filler_only("um #") && !remote_filler_only("umbrella")
-    assert remote_takes_back("no, scratch that") && remote_takes_back("Never mind") && remote_takes_back("let us start over")
+    assert remote_takes_back("no, scratch that") && remote_takes_back("Never mind") && remote_takes_back("let us start over") && remote_takes_back("no, scratch—that")
     assert !remote_takes_back("the start is over there") && !remote_takes_back("mind that")
-    let rules: Vec<Replacement> = [Replacement { find: "omp", replace: "OMP" }]
+    let rules: Vec<Replacement> = [Replacement { find: "omp", replace: "OMP" }, Replacement { find: "claude", replace: "Claude Code" }]
     let cont = ContinuationState.new()
     assert process_cleaned_transcript(" so omp works. it does ", rules.view_of(), cont, 1, "a") == "so OMP works. it does"
+    assert process_cleaned_transcript("ask Claude Code", rules.view_of(), cont, 1, "a") == "ask Claude Code"
     cont.record("so omp works", 1, "a")
     assert process_cleaned_transcript("it does", rules.view_of(), cont, 1, "a") == " it does"
 }

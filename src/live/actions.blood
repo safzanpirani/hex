@@ -537,7 +537,8 @@ priv fn sync_live_preview_mode(mut app: LiveRuntime) needs { hex_host.AsrHost, s
         let old_draft = app.models.take_draft_handle()
         if old_draft != 0 { host_asr_free(old_draft) }
         let caps = host_asr_get_caps(app.models.active_handle)
-        let allow = app.settings.user_streaming && caps.supports_streaming && app.models.active_family.allows_live_stream()
+        // A local final text would leave an upload server without its recording.
+        let allow = remote_speech_mode(app) != RemoteSpeechMode.Upload && app.settings.user_streaming && caps.supports_streaming && app.models.active_family.allows_live_stream()
         app.machine.set_stream_mode(if allow { StreamMode.Authoritative } else { StreamMode.Off })
         return
     }

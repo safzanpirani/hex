@@ -310,7 +310,8 @@ priv fn process_transcript(
 }
 
 /// For text a cleanup server already wrote in the chosen style: keeps its capitals and punctuation,
-/// restores the user's spellings and joins it to the previous dictation.
+/// restores the user's spellings and joins it to the previous dictation. The server's input already
+/// had every rule applied, so one that writes other words ("claude" as "Claude Code") must not run twice.
 priv fn process_cleaned_transcript(
     raw: str,
     rules: [Replacement],
@@ -318,7 +319,11 @@ priv fn process_cleaned_transcript(
     activity_rev: u64,
     app_bundle: str,
 ) -> str {
-    let text = apply_replacements(raw.trim(), rules)
+    let spellings: Vec<Replacement> = []
+    for r in rules {
+        if std.text.eq_ignore_ascii_case(r.find, r.replace) { spellings.push(r.clone()) }
+    }
+    let text = apply_replacements(raw.trim(), spellings.view_of())
     if !cont.has_prev || cont.last_activity_rev != activity_rev || cont.last_app_bundle != app_bundle { return text }
     apply_continuation(cont, text, activity_rev, app_bundle)
 }

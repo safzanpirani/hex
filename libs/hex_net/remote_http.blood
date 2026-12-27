@@ -5,6 +5,8 @@
 namespace hex_net
 
 priv const RH_TIMEOUT_MAX_MS: u64 = 60_000
+/// A machine that is switched off answers nothing at all, and its owner waits for the local text.
+priv const RH_CONNECT_MAX_NS: u64 = 3_000_000_000
 
 /// Outcome of `RemoteHttp.poll`.
 pub enum RemoteHttpResult {
@@ -73,7 +75,8 @@ priv fn rh_run(
 ) -> Result<HttpResponse, HttpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let tmo = if job.timeout_ms > RH_TIMEOUT_MAX_MS { RH_TIMEOUT_MAX_MS } else { job.timeout_ms }
     let deadline = deadline_after_ns(ms_to_ns_sat(tmo))
-    let fd = match remote_connect(mut p, mut evs, job.url.addr, deadline, stop) {
+    let connect_by = deadline_after_ns(RH_CONNECT_MAX_NS)
+    let fd = match remote_connect(mut p, mut evs, job.url.addr, if connect_by < deadline { connect_by } else { deadline }, stop) {
         .Some(f) => f
         .None => return .Err(.Connect)
     }

@@ -191,6 +191,12 @@ priv fn rs_take_work(shared: std.sync.Shared<std.sync.Mutex<RsShared>>, gen: u64
     })
 }
 
+/// Whether `rs_take_work` has something to answer. Connecting and sending wait on the same poller, so
+/// the wake for it may already be used up.
+priv fn rs_has_work(shared: std.sync.Shared<std.sync.Mutex<RsShared>>, gen: u64) -> bool {
+    std.sync.Shared.with_mutex(shared, { mut s => s.shutdown || s.gen != gen || s.finished || s.unsent.len() > 0 })
+}
+
 /// Waits for the socket or a wake from `feed`, `finish`, `cancel` or shutdown.
 priv fn rs_wait(mut p: std.sys.Poller, mut evs: Vec<std.sys.PollEvent>, fd: std.os.Fd, timeout_ns: u64) -> bool
     needs { std.sys.Poll }
@@ -335,6 +341,7 @@ priv fn rs_session(
                         .Partial { text, stable, revision } => {
                             let old = match (revision, last_revision) {
                                 (.Some(now), .Some(before)) => now <= before
+                                (.None, .Some(_)) => true
                                 _ => false
                             }
                             if !old {
@@ -353,6 +360,7 @@ priv fn rs_session(
             rx.consume(to)
         }
         if closed { return .Err("the server closed the connection") }
+        if id.len() > 0 && ended_ns == 0 && rs_has_work(shared, gen) { continue }
         let waits = id.len() == 0 || ended_ns != 0
         let left = if waits { remaining_ns(deadline) } else { RS_WRITE_NS }
         if left == 0 { return .Err(if ended_ns == 0 { "the server did not answer in time" } else { "the final text did not come in time" }) }
