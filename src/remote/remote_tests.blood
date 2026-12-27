@@ -1,0 +1,207 @@
+/// Cleaning ahead, rechecks, chat answers and settings of the user's own servers.
+namespace hex
+
+priv const KEPT: str = "we need 4 chairs and a table for the room, then call me"
+
+priv fn begun_at(text: str, words: Vec<str>) -> Begun {
+    let unsure: Vec<Unsure> = []
+    for w in words {
+        unsure.push(Unsure { at: std.text.find_from(text, w, 0) catch { NotFound => 0 }, sure: 0.5 })
+    }
+    Begun { text: text.clone(), unsure }
+}
+
+/// A model that always writes `answer`, one word a token. Returns the start and how often it was asked.
+priv fn recheck_against(begun: Begun, answer: str) -> (str, u64) {
+    let r = Recheck.new(begun)
+    let asked: u64 = 0
+    while r.ask() is .Some(tokens) {
+        asked += 1
+        assert answer.starts_with(r.start)
+        let rest = answer[r.start.len()..answer.len()].clone()
+        let ws = ahead_words(rest)
+        r.answer(if ws.len() >= tokens { ChatNext { text: rest[0..ws[tokens - 1].1].clone(), ended: false } } else { ChatNext { text: rest, ended: true } })
+    }
+    (r.start.clone(), asked)
+}
+
+test "recheck: a start the model still writes stays, a turned word is replaced" {
+    assert recheck_against(begun_at(KEPT, [" 4", ","]), "${KEPT} back today please") == (KEPT.clone(), 2u64)
+    let more = "and bring the plan along and bring the plan along and bring the plan along and bring the plan along"
+    for turned in [KEPT.replace("4", "four"), KEPT.replace("4 chairs and a table", "a table")] {
+        assert recheck_against(begun_at(KEPT, [" 4"]), "${turned} ${more}").0 == turned
+    }
+    let two = KEPT.replace("4", "four").replace("room,", "room.")
+    assert recheck_against(begun_at(KEPT, [" 4", " room"]), "${two} ${more}").0 == two
+}
+
+test "recheck: a start that goes another way ends there" {
+    let other = "we need nothing at all, he said, so please forget it and do not order any of that from them this week or the next"
+    assert recheck_against(begun_at(KEPT, [" 4"]), other).0 == "we need"
+    assert recheck_against(begun_at(KEPT, [" 4"]), "we need").0 == "we need"
+    // Only the closest calls are asked for.
+    let many: Vec<Unsure> = []
+    for i in 0..11u64 { many.push(Unsure { at: ahead_words(KEPT)[i].0, sure: 0.3 + i.to_f32() / 100.0 }) }
+    assert recheck_against(Begun { text: KEPT.clone(), unsure: many }, "${KEPT} now") == (KEPT.clone(), RECHECK_MOST)
+}
+
+test "ahead: text settles at sentence ends, commas and in run-ons" {
+    assert ahead_settled("one two three four five", 0) is .None
+    assert ahead_settled("one two three four five. six seven", 0) == .Some(24)
+    assert ahead_settled("one two three four five. six", 0) is .None
+    assert ahead_settled("one two three four, five six seven", 0) is .None
+    assert ahead_settled("a b c d e f g h, i j", 0) == .Some(16)
+    assert ahead_settled("a b c d e f g h i j k l m n", 0) == .Some(23)
+    assert ahead_settled("one two three four five. six seven", 24) is .None
+    assert ahead_continues("one two", "one") && !ahead_continues("onestep", "one") && ahead_continues("one", "one")
+    assert ahead_agreed("a b c d e f g h i j", "a b c d e f g h i j k") == 3
+    assert ahead_agreed("a b c d e f g h", "a b c d e f g h") == 0
+}
+
+test "ahead: agreeing passes become a start, a pause a whole answer" {
+    let a = RemoteAhead { gen: 1 }
+    let one = "alpha beta gamma delta epsilon zeta eta theta iota kappa. "
+    let first = "${one}and then"
+    assert a.plan(first, false)
+    let i1 = match a.pass { .Some(p) => p.input.clone(), .None => "" }
+    assert i1 == one.trim()
+    a.learn("Alpha beta gamma delta epsilon zeta eta theta iota kappa.", [])
+    assert a.steps.len() == 0
+    let second = "${one}and then five more words came. so there"
+    assert a.plan(second, false)
+    let i2 = match a.pass { .Some(p) => p.input.clone(), .None => "" }
+    a.learn("Alpha beta gamma delta epsilon zeta eta theta iota kappa. And then five more words came.", [Unsure { at: 5, sure: 0.4 }, Unsure { at: 40, sure: 0.4 }])
+    assert a.steps.len() == 1
+    assert a.steps[0].begun.text == "Alpha beta"
+    assert a.steps[0].begun.unsure.len() == 1
+    let (start, whole) = a.take("${i2} the end") ?? return assert false
+    assert start.text == "Alpha beta" && whole is .None
+    assert a.take("something else") is .None
+    assert a.take("${i2} the end, scratch that") is .None
+    // A pause cleans everything once.
+    assert a.plan(second, true) && !a.plan(second, true)
+    a.learn("Whole answer.", [])
+    let (_, all) = a.take(second) ?? return assert false
+    assert all == .Some("Whole answer.")
+    // The recogniser changed its mind: what no longer matches goes.
+    let _ = a.plan("another text entirely now. yes it is", false)
+    assert a.steps.len() == 0
+}
+
+test "ahead: committed words, then one pause" {
+    let a = RemoteAhead { gen: 1 }
+    assert a.listen("", 5) == AheadHeard.Nothing
+    assert a.listen("hi", 10) == AheadHeard.Words
+    assert a.listen("hi", 11) == AheadHeard.Nothing
+    assert a.listen("hi", 10 + AHEAD_PAUSE_NS) == AheadHeard.Quiet
+    assert a.listen("hi", 20 + 2 * AHEAD_PAUSE_NS) == AheadHeard.Nothing
+}
+
+test "chat: requests, answers and refusals" {
+    let s = RemoteSettings {}
+    s.values.insert("remote_cleanup_styling", "casual")
+    let body = remote_chat_body(s, "say \"hi\"\n", "so", .Tokens { n: 1 })
+    assert body.contains("[Styling: casual] [Structure: prose] [Context: general]\\nsay \\\"hi\\\"\\n")
+    assert body.contains("\"max_tokens\":1,") && body.contains("\"enable_thinking\":false") && body.contains("\"model\":\"s1-mini\"")
+    assert body.ends_with("{\"role\":\"assistant\",\"content\":\"so\"}]}")
+    s.values.insert("remote_cleanup_provider", "openai")
+    assert !s.cleans()
+    assert !remote_chat_body(s, "x", "", .Whole).contains("enable_thinking")
+
+    let ok = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"so there\"}}]}"
+    assert chat_kind(200, ok, "so", false) == "next: there|true"
+    assert chat_kind(200, ok, "no", false) == "refused"
+    assert chat_kind(400, ok, "", false) == "refused"
+    assert chat_kind(500, ok, "", false) == "failed"
+    let cut = ok.replace("\"stop\"", "\"length\"")
+    assert chat_kind(200, cut, "", false) == "failed"
+    assert chat_kind(200, cut, "", true) == "next:so there|false"
+    for bad in ["", "{}", "{\"choices\":[]}", ok.replace("\"so there\"", "null"), ok.replace("\"so there\"", "[1]"), ok.replace("\"assistant\"", "\"user\""), ok.replace("\"content\"", "\"refusal\":\"no\",\"content\""), ok.replace("\"content\"", "\"tool_calls\":[{}],\"content\"")] {
+        assert chat_kind(200, bad, "", false) == "failed"
+    }
+    assert chat_kind(200, ok.replace("\"content\"", "\"refusal\":null,\"tool_calls\":[],\"function_call\":null,\"content\""), "", false) == "next:so there|true"
+}
+
+priv fn chat_kind(status: u64, body: str, begun: str, cut_ok: bool) -> str {
+    match remote_chat_reply(status, body, begun, cut_ok) {
+        .Next { next } => "next:${next.text}|${next.ended}"
+        .Refused { .. } => "refused"
+        .Failed { .. } => "failed"
+    }
+}
+
+test "chat: a streamed answer keeps the places the model was unsure of" {
+    let head = "data: {\"choices\":[{\"finish_reason\":null,\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\n\n"
+    let sure = "data: {\"choices\":[{\"finish_reason\":null,\"delta\":{\"content\":\" you\"},\"logprobs\":{\"content\":[{\"logprob\":-0.01}]}}]}\n\n"
+    let unsure = "data: {\"choices\":[{\"finish_reason\":null,\"delta\":{\"content\":\" 4\"},\"logprobs\":{\"content\":[{\"logprob\":-0.01},{\"logprob\":-0.9}]}}]}\n\n"
+    let stop = "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\ndata: [DONE]\n\n"
+    let (text, places) = remote_chat_stream("${head}${sure}${unsure}${stop}", "see").ok() ?? return assert false
+    assert text == "see you 4" && places.len() == 1 && places[0].at == 7
+    assert remote_chat_stream("${head}${sure}", "") is .Err
+    assert remote_chat_stream("${sure}${stop.replace("\"stop\"", "\"length\"")}", "") is .Err
+    assert remote_chat_stream("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n${stop}", "") is .Err
+}
+
+test "remote text rules: hesitations, take-backs and kept style" {
+    assert remote_filler_only("Um, uh...") && remote_filler_only("") && remote_filler_only("Hmm")
+    assert !remote_filler_only("ER") && !remote_filler_only("um 4") && !remote_filler_only("um #") && !remote_filler_only("umbrella")
+    assert remote_takes_back("no, scratch that") && remote_takes_back("Never mind") && remote_takes_back("let us start over")
+    assert !remote_takes_back("the start is over there") && !remote_takes_back("mind that")
+    let rules: Vec<Replacement> = [Replacement { find: "omp", replace: "OMP" }]
+    let cont = ContinuationState.new()
+    assert process_cleaned_transcript(" so omp works. it does ", rules.view_of(), cont, 1, "a") == "so OMP works. it does"
+    cont.record("so omp works", 1, "a")
+    assert process_cleaned_transcript("it does", rules.view_of(), cont, 1, "a") == " it does"
+}
+
+test "remote settings: validation, defaults and modes" {
+    assert remote_validate_kv("remotely", "1") is .None
+    assert remote_validate_kv("remote_speech", "yes") == .Some(.Ok("1"))
+    assert remote_validate_kv("remote_speech_url", "ws://100.101.102.103:8096/v1/stream") == .Some(.Ok("ws://100.101.102.103:8096/v1/stream"))
+    assert remote_validate_kv("remote_speech_url", "none") == .Some(.Ok(""))
+    assert remote_validate_kv("remote_speech_url", "ws://example.com/") is .Some(.Err)
+    assert remote_validate_kv("remote_cleanup_url", "https://api.example.com/v1") is .Some(.Err)
+    assert remote_validate_kv("remote_cleanup_styling", "semi_casual") == .Some(.Ok("semi-casual"))
+    assert remote_validate_kv("remote_cleanup_provider", "s1_mini") == .Some(.Ok("s1_mini"))
+    assert remote_validate_kv("remote_cleanup_provider", "other") is .Some(.Err)
+    assert remote_validate_kv("remote_cleanup_seconds", "61") is .Some(.Err)
+    let s = RemoteSettings {}
+    assert s.speech_mode() == RemoteSpeechMode.Off && !s.cleans() && s.on("remote_cleanup_while_speaking")
+    s.values.insert("remote_speech", "1")
+    s.values.insert("remote_speech_url", "http://127.0.0.1:1/v1")
+    assert s.speech_mode() == RemoteSpeechMode.Off
+    s.values.insert("remote_speech_model", "m")
+    assert s.speech_mode() == RemoteSpeechMode.Upload
+    s.values.insert("remote_speech_url", "ws://127.0.0.1:1/")
+    s.values.insert("remote_cleanup", "1")
+    s.values.insert("remote_cleanup_url", "http://127.0.0.1:1/v1/")
+    assert s.speech_mode() == RemoteSpeechMode.Stream && s.cleans_ahead()
+    assert remote_join_url("http://127.0.0.1:1/v1/", "x") == "http://127.0.0.1:1/v1/x"
+}
+
+test "remote upload: a valid wav file between the form fields" {
+    let pcm: [f32; 3] = [0.0, 1.0, -1.0]
+    let b = remote_upload_body(pcm, "m1", "Hex")
+    let text = std.text.from_utf8_lossy(b.view_of())
+    assert text.contains("name=\"model\"\r\n\r\nm1\r\n") && text.contains("name=\"prompt\"\r\n\r\nHex\r\n")
+    let v = b.view_of()
+    let at = std.bytes.find_byte(v, 0, v.len(), 'R')
+    while !(v[at + 1] == 'I' && v[at + 2] == 'F') { at = std.bytes.find_byte(v, at + 1, v.len(), 'R') }
+    let clip = wav_parse(v[at..(at + 50)]).ok() ?? return assert false
+    assert clip.samples.len() == 3
+}
+
+test "remote import: the Rust fork's servers come over, inline keys do not" {
+    let src = "{\"remote_transcription\":{\"enabled\":true,\"mode\":\"stream\",\"stream_url\":\"ws://100.101.102.103:8096/v1/stream\",\"base_url\":null,\"api_key\":\"sekret\",\"send_vocabulary\":true},\"dictation_processing\":{\"default_mode\":{\"post_processing\":{\"enabled\":true,\"provider\":\"s1_mini\",\"deadline_seconds\":30,\"remote\":{\"base_url\":\"http://100.101.102.103:8093/v1\",\"model\":\"s1-mini\",\"api_key\":\"sekret\",\"s1_styling\":\"semi_casual\",\"s1_structure\":\"prose\"}}}}}"
+    let p = parse_hex_settings_json(src)
+    let s = RemoteSettings {}
+    for kv in p.remote {
+        assert !kv.1.contains("sekret")
+        s.values.insert(kv.0.clone(), kv.1.clone())
+    }
+    assert s.speech_mode() == RemoteSpeechMode.Stream && s.cleans_ahead()
+    assert s.get("remote_cleanup_styling") == "semi-casual" && s.get("remote_cleanup_url") == "http://100.101.102.103:8093/v1"
+    // An address this build refuses leaves the feature off.
+    assert parse_hex_settings_json(src.replace("ws://100.101.102.103", "wss://example.com").replace("\"s1_mini\"", "\"opencode\"")).remote.len() == 1
+    assert parse_hex_settings_json("{\"remote_transcription\":null,\"dictation_processing\":[]}").remote.len() == 0
+}

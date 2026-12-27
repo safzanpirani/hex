@@ -18,10 +18,10 @@ pub layer WakeNoop: Wake {
     fn wake() {}
 }
 
-/// Combined live provider for every `hex_net` service (`Ctl`, `LocalApi`, `LoopbackHttp`, and
-/// `ServiceDiscovery`). Callers also provide `std.sys.Host` (or the individual `std.sys` layers),
+/// Combined live provider for every `hex_net` service (`Ctl`, `LocalApi`, `LoopbackHttp`,
+/// `ServiceDiscovery`, `RemoteSpeech`, and `RemoteHttp`). Callers also provide `std.sys.Host` (or the individual `std.sys` layers),
 /// `std.sys.Threads.Live`, and a stateless `Wake` layer.
-pub layer Live = { CtlLive, LocalApiLive, LoopbackHttpLive, ServiceDiscoveryLive }
+pub layer Live = { CtlLive, LocalApiLive, LoopbackHttpLive, ServiceDiscoveryLive, RemoteSpeechLive, RemoteHttpLive }
 
 /// Shared `Poll` token reserved for a poller's cross-thread `std.sys.Waker`.
 priv const WAKE_TOKEN_RAW: u64 = 0

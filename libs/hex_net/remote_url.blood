@@ -1,0 +1,93 @@
+/// Addresses of the user's own remote speech and cleanup servers.
+/// Traffic is plaintext, so only literal loopback and Tailscale addresses are accepted; names are
+/// never looked up.
+namespace hex_net
+
+/// One validated `http://` or `ws://` address.
+pub struct RemoteUrl {
+    priv addr: std.sys.SocketAddr
+    /// `host:port` as sent in the `Host` header.
+    pub authority: str
+    /// Always starts with `/`.
+    pub path: str
+}
+
+/// `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `127.0.0.0/8` and `::1`.
+priv fn remote_ip_allowed(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let o = std.sys.Ipv4Addr.octets(v4)
+            o[0] == 127 || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        .V6(v6) => {
+            let o = std.sys.Ipv6Addr.octets(v6)
+            let tail = false
+            for i in 0..15u64 {
+                if o[i] != 0 { tail = true }
+            }
+            (!tail && o[15] == 1)
+                || (o[0] == 0xfd && o[1] == 0x7a && o[2] == 0x11 && o[3] == 0x5c && o[4] == 0xa1 && o[5] == 0xe0)
+        }
+    }
+}
+
+/// Parses `raw` when it uses `scheme` (`"http"` or `"ws"`); the error is shown to the user.
+pub fn remote_url_parse(raw: str, scheme: str) -> Result<RemoteUrl, str> {
+    let s = raw.trim()
+    let prefix = "${scheme}://"
+    if !s.starts_with(prefix) { return .Err("expected an address starting with ${prefix}") }
+    let rest = s[prefix.len()..s.len()].clone()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c <= 0x20 || c >= 0x7f || c == '#' || c == '@' { return .Err("address has characters that are not allowed") }
+    }
+    let slash = std.text.find_byte_from(rest, 0, { c => c == '/' }) ?? rest.len()
+    let host_port = rest[0..slash].clone()
+    let path = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+    if path.len() > LOOPBACK_MAX_PATH { return .Err("address is too long") }
+    let v6 = host_port.starts_with("[")
+    let host_end = if v6 {
+        std.text.find_byte_from(host_port, 0, { c => c == ']' }) ?? return .Err("address has an unclosed [")
+    } else {
+        std.text.find_byte_from(host_port, 0, { c => c == ':' }) ?? host_port.len()
+    }
+    let host = if v6 { host_port[1..host_end].clone() } else { host_port[0..host_end].clone() }
+    let after = if v6 { host_end + 1 } else { host_end }
+    let port: u64 = if after == host_port.len() {
+        80
+    } else {
+        if host_port.byte(after) != ':' { return .Err("address has an invalid port") }
+        (try std.text.parse_u64(host_port[(after + 1)..host_port.len()])).ok() ?? 0
+    }
+    if port < 1 || port > 65_535 { return .Err("address has an invalid port") }
+    let literal = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+    let ip = (try std.sys.IpAddr.parse(literal)).ok() ?? return .Err("use an IP address (Tailscale or this computer), not a name")
+    if !remote_ip_allowed(ip) { return .Err("only Tailscale and loopback addresses are allowed without encryption") }
+    .Ok(RemoteUrl { addr: std.sys.SocketAddr.from_ip(ip, port.to_u16()), authority: host_port, path })
+}
+
+/// Connects within `deadline_ns`; `stop` ends the attempt early.
+priv fn remote_connect(
+    mut p: std.sys.Poller,
+    mut evs: Vec<std.sys.PollEvent>,
+    addr: std.sys.SocketAddr,
+    deadline_ns: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let res = try std.sys.Net.connect_start(addr)
+    let started = match move res {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    match move started {
+        .Connected { fd } => .Some(move fd)
+        .InProgress { fd } => {
+            let w = wait_fd_once(mut p, mut evs, fd, IO_TOKEN_RAW, true, true, deadline_ns, LOOPBACK_POLL_SLICE_NS, true, stop)
+            if !(w is .Ready) || (try std.sys.Net.connect_finish(fd)) is .Err {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+            .Some(move fd)
+        }
+    }
+}

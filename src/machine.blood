@@ -142,6 +142,8 @@ pub struct DictationMachine {
     priv heard_signal: bool = false
     priv max_peak: f32 = 0.0
     priv total_samples: u64 = 0
+    /// The final text was already tidied to the user's taste; only spellings and joins remain.
+    priv cleaned: bool = false
     priv live_text: str = ""
     priv target_app: str = ""
     priv activity_rev: u64 = 1
@@ -267,6 +269,7 @@ priv fn clear_session_fields(mut m: DictationMachine) {
     m.max_peak = 0.0
     m.total_samples = 0
     m.live_text = ""
+    m.cleaned = false
 }
 
 priv fn reset_to_idle(mut m: DictationMachine, mut cmds: Vec<Command>, cue: Option<CueKind>) {
@@ -309,7 +312,11 @@ priv struct PendingTranscript {
 priv fn prepare_transcript(m: DictationMachine, raw: str, now_ns: u64, emit_stop_cue: bool) -> PendingTranscript {
     let end_ns = if m.released_ns > m.started_ns { m.released_ns } else { now_ns }
     let dur_ms = if end_ns > m.started_ns { ((end_ns - m.started_ns) / NS_PER_MS).to_u32() } else { 0 }
-    let text = process_transcript(raw, m.replacements.view_of(), m.continuation, m.activity_rev, m.target_app)
+    let text = if m.cleaned {
+        process_cleaned_transcript(raw, m.replacements.view_of(), m.continuation, m.activity_rev, m.target_app)
+    } else {
+        process_transcript(raw, m.replacements.view_of(), m.continuation, m.activity_rev, m.target_app)
+    }
     PendingTranscript { raw: raw.clone(), text, duration_ms: dur_ms, emit_stop_cue }
 }
 

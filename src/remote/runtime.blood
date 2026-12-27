@@ -1,0 +1,551 @@
+/// Connects the user's own speech and cleanup servers to live dictation.
+///
+/// `step_live_commands` only notes here what a take wants. `flush_live_remote` sends it after the
+/// tick's events and `poll_live_remote` brings answers back before the next ones, so the state
+/// machine sees the same events as with a local model. Every failure ends in the local path.
+namespace hex
+
+/// Longest wait of the state machine for a remote final text; the client gives up a little earlier.
+priv const REMOTE_FINISH_MS: u32 = 2_700
+priv const REMOTE_QUEUED_NS: u64 = 5_000 * NS_PER_MS
+/// The server decodes 160 ms chunks, so shorter uploads would only wait there.
+priv const REMOTE_CHUNK_MS: u32 = 80
+priv const REMOTE_PASS_MS: u64 = 3_000
+priv const REMOTE_KEY_FILE_MAX: u64 = 4_096
+
+/// The final cleanup of one dictation.
+pub struct RemoteFinal {
+    gen: u64
+    is_stream: bool
+    raw: str
+    input: str
+    started_ns: u64
+    deadline_ns: u64
+    /// `.None` once the whole answer is asked for from the start.
+    check: Option<Recheck> = Option<Recheck>.None
+    kept: str = ""
+    whole: Option<str> = Option<str>.None
+    /// What the running request goes on from.
+    begun: str = ""
+    writes_rest: bool = false
+    http: u64 = 0
+}
+
+/// One upload of a finished recording.
+@derive(Copy)
+pub struct RemoteUpload {
+    gen: u64
+    http: u64
+    started_ns: u64
+    with_terms: bool
+}
+
+pub struct LiveRemote {
+    settings: RemoteSettings = RemoteSettings {}
+    /// The take now sent to the speech server; `0` when the local model hears it.
+    gen: u64 = 0
+    begin: bool = false
+    feed: bool = false
+    finish: bool = false
+    queued: bool = false
+    /// A take the server failed before it could answer.
+    failed_gen: u64 = 0
+    cancel_gen: u64 = 0
+    stable: str = ""
+    terms: Vec<str> = []
+    /// This take's text was written by a server, so it is never submitted without a look.
+    wrote: bool = false
+    ahead: RemoteAhead = RemoteAhead {}
+    final_job: Option<RemoteFinal> = Option<RemoteFinal>.None
+    upload_wanted: u64 = 0
+    upload: Option<RemoteUpload> = Option<RemoteUpload>.None
+    /// The take whose cleanup goes on without the server.
+    local_gen: u64 = 0
+    /// The cleanup server that does not go on from a begun answer.
+    refused_url: str = ""
+}
+
+/// The bearer token from a small file; empty when none is set. `.Err` never holds file contents.
+priv fn remote_token(settings: RemoteSettings, key: str) -> Result<str, str> needs { std.sys.Fs } {
+    let path = settings.get(key)
+    if path.len() == 0 { return .Ok("") }
+    match read_file_bounded_bytes(path, REMOTE_KEY_FILE_MAX) {
+        .Ok(bytes) => {
+            let tok = std.text.from_utf8_lossy(bytes.view_of()).trim().clone()
+            for i in 0..tok.len() {
+                if tok.byte(i) <= 0x20 || tok.byte(i) >= 0x7f { return .Err("key file is not a single token") }
+            }
+            if tok.len() == 0 { .Err("key file is empty") } else { .Ok(tok) }
+        }
+        _ => .Err("key file cannot be read")
+    }
+}
+
+/// The servers understand English only, like the cleanup model.
+priv fn remote_speech_mode(app: LiveRuntime) -> RemoteSpeechMode {
+    let m = app.remote.settings.speech_mode()
+    if m == RemoteSpeechMode.Off || !remote_language_ok(app.settings.model_lang, app.settings.model_label) { .Off } else { m }
+}
+
+/// `auto` counts as English unless the chosen model is known to hear other languages too.
+priv fn remote_language_ok(lang: str, model_label: str) -> bool {
+    model_label.len() == 0 && (lang == "auto" || lang.len() == 0) || cleanup_is_english(lang, model_label)
+}
+
+/// Lets the state machine stream to the server. Answers false when the local model should hear it.
+priv fn remote_sync_stream_mode(mut app: LiveRuntime) -> bool {
+    let std_cfg = DictationConfig.default()
+    let on = remote_speech_mode(app) == RemoteSpeechMode.Stream
+    app.machine.cfg.stream_chunk_ms = if on { REMOTE_CHUNK_MS } else { std_cfg.stream_chunk_ms }
+    app.machine.cfg.stream_deadline_ms = if on { REMOTE_FINISH_MS } else { std_cfg.stream_deadline_ms }
+    if on {
+        app.machine.set_stream_mode(.Authoritative)
+        if !app.settings.live_words_available {
+            app.settings.live_words_available = true
+            app.history.dirty = true
+        }
+    }
+    on
+}
+
+pub fn LiveRemote.start_take(mut r: LiveRemote) {
+    if r.gen != 0 { r.cancel_gen = r.gen }
+    r.gen = 0
+    r.begin = false
+    r.feed = false
+    r.finish = false
+    r.queued = false
+    r.stable = ""
+    r.wrote = false
+    r.local_gen = 0
+}
+
+/// Notes that take `gen` streams to the server. Answers false when it does not.
+priv fn remote_begin_stream(mut app: LiveRuntime, gen: u64) -> bool {
+    if remote_speech_mode(app) != RemoteSpeechMode.Stream { return false }
+    app.remote.gen = gen
+    app.remote.begin = true
+    app.remote.terms = remote_vocabulary(app)
+    true
+}
+
+/// The saved terms, never words read from the screen.
+priv fn remote_vocabulary(app: LiveRuntime) -> Vec<str> {
+    let out: Vec<str> = []
+    if !app.remote.settings.on("remote_speech_vocabulary") { return out }
+    for r in app.machine.replacements {
+        if r.replace.len() > 0 && r.replace.len() <= 64 && !r.replace.contains("\n") { out.push(r.replace.clone()) }
+    }
+    out
+}
+
+pub fn LiveRemote.drop_take(mut r: LiveRemote, gen: u64) {
+    if r.gen == gen && gen != 0 {
+        r.cancel_gen = gen
+        r.gen = 0
+        r.begin = false
+        r.feed = false
+        r.finish = false
+    }
+}
+
+/// Uploads the recording instead of transcribing it here, once per take.
+priv fn remote_take_offline(mut app: LiveRuntime, gen: u64) -> bool {
+    if remote_speech_mode(app) != RemoteSpeechMode.Upload { return false }
+    app.remote.upload_wanted = gen
+    true
+}
+
+priv fn remote_fail_take(mut r: LiveRemote, gen: u64, reason: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[blood-hex] remote_speech gen=${gen} failed: ${reason}")
+    r.failed_gen = gen
+    r.drop_take(gen)
+}
+
+/// Sends what this tick's events asked for.
+priv fn flush_live_remote(mut app: LiveRuntime, now_ns: u64) needs { hex_net.RemoteSpeech, hex_net.RemoteHttp, std.sys.Fs, std.sys.Stdio } {
+    if app.remote.cancel_gen != 0 {
+        host_remote_speech_cancel(app.remote.cancel_gen)
+        app.remote.cancel_gen = 0
+    }
+    let gen = app.remote.gen
+    if gen != 0 && app.remote.begin {
+        app.remote.begin = false
+        match remote_token(app.remote.settings, "remote_speech_key_file") {
+            .Err(reason) => remote_fail_take(mut app.remote, gen, reason)
+            .Ok(tok) => {
+                if !host_remote_speech_begin(gen, app.remote.settings.get("remote_speech_url"), tok, app.remote.terms) {
+                    remote_fail_take(mut app.remote, gen, "could not start")
+                }
+            }
+        }
+    }
+    if app.remote.gen != 0 && (app.remote.feed || app.remote.finish) {
+        app.remote.feed = false
+        let from = app.audio.stream_cursor
+        let to = app.audio.captured_16k.len()
+        if to > from {
+            if host_remote_speech_feed(gen, app.audio.captured_16k.view_of()[from..to]) {
+                app.audio.stream_cursor = to
+            } else {
+                remote_fail_take(mut app.remote, gen, "the server stopped taking audio")
+            }
+        }
+    }
+    if app.remote.gen != 0 && app.remote.finish {
+        app.remote.finish = false
+        if !host_remote_speech_finish(gen) { remote_fail_take(mut app.remote, gen, "ended before the release") }
+        if app.remote.queued { app.machine.finalize_deadline_ns += REMOTE_QUEUED_NS }
+    }
+    if app.remote.upload_wanted != 0 {
+        let want = app.remote.upload_wanted
+        app.remote.upload_wanted = 0
+        if !remote_start_upload(mut app, want, true, now_ns) { app.remote.upload = .Some(RemoteUpload { gen: want, http: 0, started_ns: now_ns, with_terms: false }) }
+    }
+}
+
+priv fn remote_start_upload(mut app: LiveRuntime, gen: u64, with_terms: bool, now_ns: u64) -> bool needs { hex_net.RemoteHttp, std.sys.Fs } {
+    let tok = remote_token(app.remote.settings, "remote_speech_key_file").ok() ?? return false
+    let pcm = app.audio.captured_16k.view_of()
+    let terms = if with_terms { std.text.join(remote_vocabulary(app), ", ") } else { "" }
+    let body = remote_upload_body(pcm, app.remote.settings.get("remote_speech_model"), terms)
+    // Three seconds and a twentieth of the recording's length.
+    let http = host_remote_post(remote_join_url(app.remote.settings.get("remote_speech_url"), "audio/transcriptions"), tok, "multipart/form-data; boundary=${REMOTE_BOUNDARY}", body.view_of(), 3_000 + pcm.len() / 320)
+    if http == 0 { return false }
+    app.remote.upload = .Some(RemoteUpload { gen, http, started_ns: now_ns, with_terms: terms.len() > 0 })
+    true
+}
+
+priv const REMOTE_BOUNDARY: str = "hex-7b1d5f0c9a3e4826"
+
+/// `POST <base>/audio/transcriptions` with the recording as a 16-bit WAV file.
+priv fn remote_upload_body(pcm: [f32], model: str, terms: str) -> std.bytes.Bytes {
+    let size = pcm.len() * 2
+    let out = std.bytes.Bytes.with_capacity(size + 800 + terms.len())
+    remote_push_field(mut out, "model", model)
+    remote_push_field(mut out, "language", "en")
+    remote_push_field(mut out, "response_format", "json")
+    if terms.len() > 0 { remote_push_field(mut out, "prompt", terms) }
+    out.push_str("--${REMOTE_BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictation.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF")
+    out.push_u32_le((36 + size).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(16_000)
+    out.push_u32_le(32_000)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size.to_u32())
+    for x in pcm {
+        let v = if std.f32.is_finite(x) { std.f32.clamp(x, -1.0, 1.0) } else { 0.0f32 }
+        out.push_u16_le(((std.f32.round(v * 32_767.0) + 65_536.0).to_u32() & 0xffff).to_u16())
+    }
+    out.push_str("\r\n--${REMOTE_BOUNDARY}--\r\n")
+    out
+}
+
+priv fn remote_push_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str("--${REMOTE_BOUNDARY}\r\nContent-Disposition: form-data; name=\"${name}\"\r\n\r\n${value}\r\n")
+}
+
+/// Brings answers back as the events a local model would have caused.
+priv fn poll_live_remote(mut app: LiveRuntime, now_ns: u64, mut events: Vec<Event>)
+    needs { hex_host.AsrHost, hex_host.PasteHost, hex_host.CleanupHost, hex_net.RemoteSpeech, hex_net.RemoteHttp, std.sys.Fs, std.sys.Stdio }
+{
+    if app.remote.failed_gen != 0 {
+        events.push(Event.StreamFinished { gen: app.remote.failed_gen, text: "", ok: false, t_ns: now_ns })
+        app.remote.failed_gen = 0
+    }
+    while host_remote_speech_poll() is .Some(news) {
+        match news {
+            .Ready { gen, queued } => if gen == app.remote.gen { app.remote.queued = queued }
+            .Partial { gen, text, stable } => {
+                if gen != app.remote.gen || gen != app.machine.gen { continue }
+                if app.machine.live_text.len() == 0 && text.len() > 0 && now_ns > app.machine.started_ns {
+                    std.sys.Stdio.eprintln("[blood-hex] first_partial ms=${(now_ns - app.machine.started_ns) / NS_PER_MS} remote=true")
+                }
+                app.remote.stable = stable
+                events.push(Event.PartialTranscript { gen, text })
+            }
+            .Final { gen, text, elapsed_us } => {
+                if gen != app.remote.gen || gen != app.machine.gen { continue }
+                app.remote.gen = 0
+                app.remote.wrote = true
+                app.hud.last_asr_ms = (elapsed_us / 1000).to_i64()
+                app.hud.finish_to_poll_us = (host_now_ns() - app.hud.finish_ns) / 1000
+                let raw = filter_quiet_hallucination(app.audio.captured_16k.view_of(), text)
+                app.hud.last_raw_asr = raw.clone()
+                std.sys.Stdio.eprintln("[blood-hex] remote_speech gen=${gen} final_ms=${elapsed_us / 1000}")
+                live_finish_with_cleanup(mut app, raw, gen, true, now_ns, mut events)
+            }
+            .Failed { gen, reason } => {
+                if gen != app.remote.gen { continue }
+                std.sys.Stdio.eprintln("[blood-hex] remote_speech gen=${gen} failed: ${reason}")
+                app.remote.gen = 0
+                events.push(Event.StreamFinished { gen, text: "", ok: false, t_ns: now_ns })
+            }
+        }
+    }
+    remote_poll_upload(mut app, now_ns, mut events)
+    remote_step_ahead(mut app, now_ns)
+    remote_step_final(mut app, now_ns, mut events)
+}
+
+priv fn remote_poll_upload(mut app: LiveRuntime, now_ns: u64, mut events: Vec<Event>)
+    needs { hex_host.AsrHost, hex_host.PasteHost, hex_host.CleanupHost, hex_net.RemoteHttp, std.sys.Fs, std.sys.Stdio }
+{
+    let up = Option.take(mut app.remote.upload) ?? return
+    if up.gen != app.machine.gen || !app.machine.waiting_offline {
+        host_remote_post_cancel(up.http)
+        return
+    }
+    let text = ""
+    match host_remote_post_poll(up.http) {
+        .Pending => {
+            app.remote.upload = .Some(up)
+            return
+        }
+        .Done { status, body } => {
+            // Some servers know neither the prompt nor its length limit.
+            if up.with_terms && (status == 400 || status == 422) && remote_start_upload(mut app, up.gen, false, now_ns) { return }
+            if status >= 200 && status < 300 {
+                let raw: [u8] = body
+                text = (try std.json.Cursor.new(raw).str_or("text", "")).ok() ?? ""
+            }
+        }
+        .Failed => {}
+    }
+    text = filter_quiet_hallucination(app.audio.captured_16k.view_of(), text).trim().clone()
+    let ms = (now_ns - up.started_ns) / NS_PER_MS
+    if text.len() == 0 {
+        // A blank answer proves nothing, so this Mac listens too.
+        std.sys.Stdio.eprintln("[blood-hex] remote_speech upload gen=${up.gen} gave no text after ${ms} ms")
+        app.machine.renew_offline_deadline(now_ns)
+        live_run_offline(mut app, up.gen, now_ns, mut events)
+        return
+    }
+    std.sys.Stdio.eprintln("[blood-hex] remote_speech upload gen=${up.gen} ms=${ms}")
+    app.remote.wrote = true
+    app.hud.last_asr_ms = ms.to_i64()
+    app.hud.last_raw_asr = text.clone()
+    live_finish_with_cleanup(mut app, text, up.gen, false, now_ns, mut events)
+}
+
+/// The text the cleanup server gets: the user's spellings are already in it.
+priv fn remote_cleanup_input(raw: str, rules: [Replacement]) -> str {
+    normalize_whitespace(apply_replacements(raw.trim(), rules))
+}
+
+/// The style and switch of the mode for the target app also hold for the server.
+priv fn remote_mode_cleans(app: LiveRuntime, page_url: str) -> bool {
+    let mi = live_dictation_mode_info(app.paste_picker, app.machine.target_app, page_url, app.settings.app_modes_enabled)
+    (!mi.matched || mi.cleanup_enabled) && !(mi.style is .Verbatim)
+}
+
+priv fn remote_post_chat(settings: RemoteSettings, body: str, timeout_ms: u64) -> u64 needs { hex_net.RemoteHttp, std.sys.Fs } {
+    let tok = remote_token(settings, "remote_cleanup_key_file").ok() ?? return 0
+    host_remote_post_json(remote_join_url(settings.get("remote_cleanup_url"), "chat/completions"), tok, body, timeout_ms)
+}
+
+/// Cleans the committed words while the take is still recorded.
+priv fn remote_step_ahead(mut app: LiveRuntime, now_ns: u64) needs { hex_net.RemoteHttp, std.sys.Fs, std.sys.Stdio } {
+    let recording = app.machine.phase is .Recording || app.machine.phase is .ReleaseTail
+    if app.remote.ahead.gen != app.machine.gen || !app.machine.is_active() {
+        if app.remote.ahead.http != 0 { host_remote_post_cancel(app.remote.ahead.http) }
+        if app.remote.ahead.gen != 0 { app.remote.ahead = RemoteAhead {} }
+        if !recording || app.remote.gen == 0 || app.remote.gen != app.machine.gen { return }
+        if !app.remote.settings.cleans_ahead() || app.remote.refused_url == app.remote.settings.get("remote_cleanup_url") || !remote_mode_cleans(app, app.hud.target_url) { return }
+        app.remote.ahead = RemoteAhead { gen: app.machine.gen }
+    }
+    if app.remote.ahead.http != 0 {
+        let quiet = match app.remote.ahead.pass { .Some(p) => p.quiet, .None => false }
+        if !recording && !quiet {
+            // Nobody waits for it: the final answer is asked for next.
+            host_remote_post_cancel(app.remote.ahead.http)
+            app.remote.ahead.http = 0
+            app.remote.ahead.stopped = true
+            return
+        }
+        match host_remote_post_poll(app.remote.ahead.http) {
+            .Pending => return
+            .Failed => remote_stop_ahead(mut app.remote.ahead, "no answer")
+            .Done { status, body } => {
+                app.remote.ahead.http = 0
+                let begun = match app.remote.ahead.pass { .Some(p) => p.begun.text.clone(), .None => "" }
+                let res: Result<(str, Vec<Unsure>), str> = if status == 200 { remote_chat_stream(body, begun) } else { .Err("HTTP ${status}") }
+                match res {
+                    .Ok((answer, unsure)) => app.remote.ahead.learn(answer, unsure)
+                    .Err(reason) => remote_stop_ahead(mut app.remote.ahead, reason)
+                }
+            }
+        }
+    }
+    if !recording || app.remote.ahead.stopped { return }
+    let heard = app.remote.ahead.listen(app.remote.stable, now_ns)
+    if heard == AheadHeard.Nothing { return }
+    let text = remote_cleanup_input(app.remote.stable, app.machine.replacements.view_of())
+    if remote_takes_back(text) {
+        app.remote.ahead.forget()
+        return
+    }
+    if !app.remote.ahead.plan(text, heard == AheadHeard.Quiet) { return }
+    if app.remote.ahead.pass is .Some(p) {
+        let body = remote_chat_body(app.remote.settings, p.input, p.begun.text, .Stream { most: p.input.len() + 50 })
+        app.remote.ahead.http = remote_post_chat(app.remote.settings, body, REMOTE_PASS_MS)
+        if app.remote.ahead.http == 0 { remote_stop_ahead(mut app.remote.ahead, "could not start") }
+    }
+}
+
+/// What was learned still holds; a server in trouble gets no more.
+priv fn remote_stop_ahead(mut a: RemoteAhead, reason: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[blood-hex] stopped cleaning ahead after ${a.passes} passes: ${reason}")
+    a.http = 0
+    a.pass = .None
+    a.stopped = true
+}
+
+/// Takes over the cleanup of a finished text. Answers false when the local path should do it.
+priv fn remote_take_cleanup(mut app: LiveRuntime, raw: str, gen: u64, is_stream: bool, page_url: str, now_ns: u64) -> bool {
+    if app.remote.local_gen == gen || !app.remote.settings.cleans() || gen != app.machine.gen { return false }
+    if raw.trim().len() == 0 || !remote_mode_cleans(app, page_url) { return false }
+    let input = remote_cleanup_input(raw, app.machine.replacements.view_of())
+    // A spoken undo is a command, not text to tidy.
+    if apply_voice_commands_and_snippets(input, app.settings.snippets.view_of(), app.settings.commands_enabled) is .ScratchLast { return false }
+    let seconds = parse_u64_opt(app.remote.settings.get("remote_cleanup_seconds")) ?? 30
+    let job = RemoteFinal { gen, is_stream, raw: raw.clone(), input: input.clone(), started_ns: now_ns, deadline_ns: now_ns + seconds * 1000 * NS_PER_MS }
+    if app.remote.ahead.gen == gen && app.remote.refused_url != app.remote.settings.get("remote_cleanup_url") {
+        if app.remote.ahead.take(input) is .Some((begun, whole)) {
+            job.check = .Some(Recheck.new(begun))
+            job.kept = begun.text.clone()
+            job.whole = whole
+        }
+    }
+    app.remote.ahead.stopped = true
+    if app.machine.finalize_deadline_ns != 0 && app.machine.finalize_deadline_ns < job.deadline_ns { app.machine.finalize_deadline_ns = job.deadline_ns + 250 * NS_PER_MS }
+    app.remote.final_job = .Some(job)
+    true
+}
+
+pub enum RemoteFinalAsk {
+    Answer { text: str }
+    Ask { begun: str, ask: ChatAsk }
+}
+
+/// The next request of a final cleanup, or its answer.
+pub fn RemoteFinal.ask_next(mut f: RemoteFinal) -> RemoteFinalAsk {
+    if Option.take(mut f.check) is .Some(taken) {
+        let r = taken
+        let tokens = r.ask()
+        let start = r.start.clone()
+        f.check = .Some(r)
+        if tokens is .Some(n) { return .Ask { begun: start, ask: .Tokens { n } } }
+        // A pause's whole answer holds as long as its start does.
+        let holds = start == f.kept
+        if holds {
+            if f.whole is .Some(answer) { return .Answer { text: answer.clone() } }
+        }
+        f.writes_rest = true
+        return .Ask { begun: start, ask: .Whole }
+    }
+    f.writes_rest = true
+    .Ask { begun: "", ask: .Whole }
+}
+
+/// Advances the final cleanup and emits the finish event once its text is there.
+priv fn remote_step_final(mut app: LiveRuntime, now_ns: u64, mut events: Vec<Event>)
+    needs { hex_host.AsrHost, hex_host.PasteHost, hex_host.CleanupHost, hex_net.RemoteHttp, std.sys.Fs, std.sys.Stdio }
+{
+    let f = Option.take(mut app.remote.final_job) ?? return
+    if f.gen != app.machine.gen || !app.machine.is_active() || events_has_cancel(events.view_of()) {
+        host_remote_post_cancel(f.http)
+        return
+    }
+    let failure = ""
+    let answer = ""
+    if f.http != 0 {
+        match host_remote_post_poll(f.http) {
+            .Pending => {
+                app.remote.final_job = .Some(f)
+                return
+            }
+            .Failed => failure = "no answer"
+            .Done { status, body } => {
+                f.http = 0
+                match remote_chat_reply(status, body, f.begun, !f.writes_rest) {
+                    .Next { next } => {
+                        if f.writes_rest {
+                            answer = "${f.begun}${next.text}"
+                            remote_finish_cleanup(mut app, f, answer, now_ns, mut events)
+                            return
+                        }
+                        if Option.take(mut f.check) is .Some(taken) {
+                            let r = taken
+                            r.answer(next)
+                            f.check = .Some(r)
+                        }
+                    }
+                    .Failed { reason } => failure = reason
+                    .Refused { reason } => {
+                        if f.begun.len() == 0 {
+                            failure = reason
+                        } else {
+                            // This server only answers whole questions: ask one, now and from now on.
+                            std.sys.Stdio.eprintln("[blood-hex] cleanup server does not go on from a begun answer: ${reason}")
+                            app.remote.refused_url = app.remote.settings.get("remote_cleanup_url")
+                            f.check = .None
+                            f.whole = .None
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if failure.len() == 0 {
+        match f.ask_next() {
+            .Answer { text } => {
+                remote_finish_cleanup(mut app, f, text, now_ns, mut events)
+                return
+            }
+            .Ask { begun, ask } => {
+                let left = if f.deadline_ns > now_ns { (f.deadline_ns - now_ns) / NS_PER_MS } else { 0 }
+                f.http = if left == 0 { 0 } else { remote_post_chat(app.remote.settings, remote_chat_body(app.remote.settings, f.input, begun, ask), left) }
+                f.begun = begun
+                if f.http != 0 {
+                    app.remote.final_job = .Some(f)
+                    return
+                }
+                failure = "could not start"
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("[blood-hex] remote_cleanup gen=${f.gen} failed after ${(now_ns - f.started_ns) / NS_PER_MS} ms: ${failure}")
+    app.remote.local_gen = f.gen
+    live_finish_with_cleanup(mut app, f.raw, f.gen, f.is_stream, now_ns, mut events)
+}
+
+priv fn remote_finish_cleanup(mut app: LiveRuntime, f: RemoteFinal, answer: str, now_ns: u64, mut events: Vec<Event>)
+    needs { hex_host.AsrHost, hex_host.PasteHost, hex_host.CleanupHost, std.sys.Stdio }
+{
+    let text = answer.trim().clone()
+    let ms = (now_ns - f.started_ns) / NS_PER_MS
+    if text.len() == 0 && !remote_filler_only(f.input) {
+        std.sys.Stdio.eprintln("[blood-hex] remote_cleanup gen=${f.gen} answered nothing for real words")
+        app.remote.local_gen = f.gen
+        live_finish_with_cleanup(mut app, f.raw, f.gen, f.is_stream, now_ns, mut events)
+        return
+    }
+    let kept = ahead_words(f.kept).len()
+    std.sys.Stdio.eprintln("[blood-hex] remote_cleanup gen=${f.gen} ms=${ms} kept_words=${kept} whole=${f.whole is .Some} passes=${app.remote.ahead.passes}")
+    app.hud.last_cleanup_ms = ms.to_i64()
+    app.remote.wrote = true
+    app.machine.cleaned = true
+    if text.len() == 0 {
+        // An empty stream result would start a local decode; only hesitations were said.
+        app.machine.waiting_offline = true
+        emit_cleanup_finished(false, f.gen, "", now_ns, mut events)
+        return
+    }
+    emit_cleanup_finished(f.is_stream, f.gen, text, now_ns, mut events)
+}

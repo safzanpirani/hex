@@ -1,0 +1,103 @@
+/// RFC 6455 client framing for the remote speech socket (pure; no I/O).
+namespace hex_net
+
+priv const WS_OP_CONT: u8 = 0
+priv const WS_OP_TEXT: u8 = 1
+priv const WS_OP_BINARY: u8 = 2
+priv const WS_OP_CLOSE: u8 = 8
+priv const WS_OP_PING: u8 = 9
+priv const WS_OP_PONG: u8 = 10
+
+/// Largest message taken from the server.
+priv const WS_MAX_MESSAGE: u64 = 1024 * 1024
+
+@derive(Copy, Eq)
+priv enum WsFrame {
+    NeedMore
+    Bad
+    /// The payload is `buf[from..to]`; the frame ends at `to`.
+    Frame { fin: bool, op: u8, from: u64, to: u64 }
+}
+
+/// Reads the first server frame in `b`. Servers never mask and no extension is negotiated.
+priv fn ws_next_frame(b: [u8]) -> WsFrame {
+    if b.len() < 2 { return .NeedMore }
+    if (b[0] & 0x70) != 0 || (b[1] & 0x80) != 0 { return .Bad }
+    let fin = (b[0] & 0x80) != 0
+    let op = b[0] & 0x0f
+    let known = op <= WS_OP_BINARY || (op >= WS_OP_CLOSE && op <= WS_OP_PONG)
+    let len = (b[1] & 0x7f).to_u64()
+    if !known || (op >= WS_OP_CLOSE && (!fin || len > 125)) { return .Bad }
+    let from: u64 = if len == 126 { 4 } else if len == 127 { 10 } else { 2 }
+    if b.len() < from { return .NeedMore }
+    if len == 126 || len == 127 {
+        len = 0
+        for i in 2..from {
+            if len > WS_MAX_MESSAGE { return .Bad }
+            len = len * 256 + b[i].to_u64()
+        }
+    }
+    if len > WS_MAX_MESSAGE { return .Bad }
+    if b.len() - from < len { return .NeedMore }
+    .Frame { fin, op, from, to: from + len }
+}
+
+/// One whole client message; `mask` holds four random bytes.
+priv fn ws_client_frame(op: u8, payload: [u8], mask: [u8]) -> std.bytes.Bytes {
+    let n = payload.len()
+    let out = std.bytes.Bytes.with_capacity(n + 14)
+    out.push_byte(0x80 | op)
+    if n < 126 {
+        out.push_byte(0x80 | n.to_u8())
+    } else if n <= 0xffff {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0x80 | 127)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(mask)
+    for i in 0..n {
+        out.push_byte(payload[i] ^ mask[i & 3])
+    }
+    out
+}
+
+priv fn b64(bytes: [u8]) -> str {
+    let out = Vec.zeroed_u8(std.enc.base64_encoded_len(bytes.len(), .Standard))
+    let n = std.enc.base64_encode_into(bytes, .Standard, mut out)
+    std.text.from_utf8_lossy(out.view_of()[0..n])
+}
+
+/// `Sec-WebSocket-Accept` for a `Sec-WebSocket-Key`.
+priv fn ws_accept_key(key: str) -> str {
+    let src = std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let digest = std.crypto.sha1(src.view_of())
+    b64(digest)
+}
+
+priv fn ws_upgrade_request(url: RemoteUrl, key: str, token: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(320 + url.path.len() + token.len())
+    out.push_str("GET ${url.path} HTTP/1.1\r\nHost: ${url.authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${key}\r\n")
+    if token.len() > 0 { out.push_str("Authorization: Bearer ${token}\r\n") }
+    out.push_str("\r\n")
+    out
+}
+
+/// Whether the response head `raw[0..head_len]` accepts the upgrade for `key`.
+priv fn ws_upgrade_accepted(raw: [u8], head_len: u64, key: str) -> bool {
+    if !bytes_eq_str(raw[0..(if head_len < 12 { head_len } else { 12 })], "HTTP/1.1 101") { return false }
+    let want = ws_accept_key(key)
+    let pos = (find_crlf(raw, 0, head_len) ?? return false) + 2
+    while pos < head_len {
+        let nl = find_crlf(raw, pos, head_len) ?? return false
+        let colon = std.bytes.find_byte(raw, pos, nl, ':')
+        if colon < nl && bytes_ci_eq_str(raw[pos..colon], "sec-websocket-accept") {
+            let (lo, hi) = trim_ows(raw, colon + 1, nl)
+            return bytes_eq_str(raw[lo..hi], want)
+        }
+        pos = nl + 2
+    }
+    false
+}

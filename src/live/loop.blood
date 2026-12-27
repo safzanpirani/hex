@@ -458,7 +458,7 @@ priv fn live_step_hud_paint(mut app: LiveRuntime, mut st: LiveLoopState, hud_act
     // Errors always float above the pill; live streaming words float via critically damped spring ribbon when `live_preview` is ON.
     // Preview borrows the Appearance stage's state and sample phrase for this paint only (never app.hud.text).
     app.hud.live_preview = app.settings.live_preview
-    app.hud.live_words_available = preview_now || (app.settings.live_words_available && !(app.models.live_words_mode() is .Off))
+    app.hud.live_words_available = preview_now || (app.settings.live_words_available && (!(app.models.live_words_mode() is .Off) || remote_speech_mode(app) == RemoteSpeechMode.Stream))
     app.hud.live_words_rim = app.settings.live_words_rim
     let real_mode = app.hud.mode
     if preview_now {

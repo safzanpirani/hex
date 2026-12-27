@@ -528,6 +528,11 @@ priv fn sync_live_preview_mode(mut app: LiveRuntime) needs { hex_host.AsrHost, s
         return
     }
     app.hud.preview_sync_pending = false
+    if remote_sync_stream_mode(mut app) {
+        let unused = app.models.take_draft_handle()
+        if unused != 0 { host_asr_free(unused) }
+        return
+    }
     if !app.settings.hud_visible || !app.settings.live_preview {
         let old_draft = app.models.take_draft_handle()
         if old_draft != 0 { host_asr_free(old_draft) }

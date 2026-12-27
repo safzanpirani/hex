@@ -221,6 +221,21 @@ priv fn lb_exec_with_poller(
     defer std.sys.Net.close_quiet(move fd)
 
     let hdr = build_loopback_request_header(method, host, is_v6, port, path, auth_header, body.len())
+    http_exchange(mut p, mut evs, fd, mut hdr, body, deadline_ns, resp_cap, check_stop, stop)
+}
+
+/// Sends one request on a connected socket and reads the whole response. Wipes `hdr`.
+priv fn http_exchange(
+    mut p: std.sys.Poller,
+    mut evs: Vec<std.sys.PollEvent>,
+    fd: std.os.Fd,
+    mut hdr: std.bytes.Bytes,
+    body: [u8],
+    deadline_ns: u64,
+    resp_cap: u64,
+    check_stop: bool,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<HttpResponse, HttpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let sent_hdr = send_all_until(mut p, mut evs, fd, IO_TOKEN_RAW, hdr.view_of(), deadline_ns, LOOPBACK_POLL_SLICE_NS, check_stop, stop)
     hdr.zeroize()
     if !sent_hdr {

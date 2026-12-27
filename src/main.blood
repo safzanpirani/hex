@@ -444,7 +444,7 @@ pub fn run_main() -> u8
         std.sys.FsSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random,
         std.os.Libc, release.Darwin, ui.WindowHost, ui.WaylandHost, CompanionResizeSym,
         hex_host.AsrHost, hex_host.AudioHost, hex_host.HotkeyHost, hex_host.PasteHost, hex_host.StatusHost, hex_host.CleanupHost,
-        hex_net.Ctl, hex_net.LocalApi, hex_net.LoopbackHttp, hex_net.ServiceDiscovery,
+        hex_net.Ctl, hex_net.LocalApi, hex_net.LoopbackHttp, hex_net.ServiceDiscovery, hex_net.RemoteSpeech, hex_net.RemoteHttp,
     }
 {
     let opts = match parse_cli_args(std.os.args()) {

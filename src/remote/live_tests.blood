@@ -1,0 +1,129 @@
+/// Whole takes through the live runtime: a dead server always, the real ones when
+/// `HEX_REMOTE_WAV`, `HEX_REMOTE_SPEECH_URL` and `HEX_REMOTE_CLEANUP_URL` name them (`HEX_REMOTE_OUT`
+/// takes the timings).
+namespace hex
+
+priv struct TakeResult {
+    pasted: str = ""
+    shown: str = ""
+    partials: u64 = 0
+    release_to_paste_ms: u64 = 0
+    kept: u64 = 0
+}
+
+priv fn remote_live_tick(mut app: LiveRuntime, ev: Event, mut db: bsqlite.Database, mut pb: PasteBoard)
+    needs { ui.WindowHost, hex_host.AsrHost, hex_host.AudioHost, hex_host.PasteHost, hex_host.StatusHost, hex_host.CleanupHost, hex_net.RemoteSpeech, hex_net.RemoteHttp, std.sys.Fs, std.sys.Stdio }
+{
+    let now = host_now_ns()
+    let events: Vec<Event> = []
+    poll_live_remote(mut app, now, mut events)
+    events.push(ev.clone())
+    events.push(Event.Tick { t_ns: now })
+    while events.len() > 0 {
+        let more: Vec<Event> = []
+        for e in events { step_live_commands(mut app, e, now, mut db, mut more, mut pb) }
+        events = more
+    }
+    flush_live_remote(mut app, now)
+}
+
+/// Speaks `pcm` in real time, pauses `pause_ms`, releases, and waits for the text.
+priv fn remote_live_take(mut app: LiveRuntime, pcm: Vec<f32>, pause_ms: u64, mut db: bsqlite.Database) -> TakeResult
+    needs { ui.WindowHost, hex_host.AsrHost, hex_host.AudioHost, hex_host.PasteHost, hex_host.StatusHost, hex_host.CleanupHost, hex_net.RemoteSpeech, hex_net.RemoteHttp, std.sys.Fs, std.sys.Stdio }
+{
+    let res = TakeResult {}
+    let pb = pb_memory("before")
+    let t0 = host_now_ns()
+    remote_live_tick(mut app, .StartRequested { is_tap_mode: true, app_bundle: "com.test", t_ns: t0 }, mut db, mut pb)
+    let at: u64 = 0
+    let total = pcm.len() + pause_ms * 16
+    let last = ""
+    while at < total {
+        let n = if total - at < 320 { total - at } else { 320 }
+        for i in at..(at + n) { app.audio.captured_16k.push(if i < pcm.len() { pcm[i] } else { 0.0 }) }
+        at += n
+        let voiced = at < pcm.len()
+        remote_live_tick(mut app, .AudioLevel { peak: 0.3, rms: 0.12, speech: voiced, quiet: !voiced, sample_count: n, t_ns: host_now_ns() }, mut db, mut pb)
+        if app.machine.live_text != last {
+            last = app.machine.live_text.clone()
+            res.partials += 1
+        }
+        let due = t0 + at * 62_500
+        let now = host_now_ns()
+        if due > now { host_sleep_ms((due - now) / NS_PER_MS) }
+    }
+    let released = host_now_ns()
+    app.hud.release_ns = released
+    remote_live_tick(mut app, .StopRequested { t_ns: released }, mut db, mut pb)
+    while app.machine.is_active() && host_now_ns() < released + 20_000 * NS_PER_MS {
+        host_sleep_ms(1)
+        if app.remote.final_job is .Some(f) && f.kept.len() > 0 { res.kept = ahead_words(f.kept).len() }
+        remote_live_tick(mut app, .Tick { t_ns: host_now_ns() }, mut db, mut pb)
+    }
+    res.release_to_paste_ms = (host_now_ns() - released) / NS_PER_MS
+    res.shown = app.hud.text.clone()
+    // The settle window of an earlier paste may still hold this one.
+    if app.pending_paste is .Some(pp) { res.pasted = pp.text.clone() }
+    app.pending_paste = .None
+    app.pending_paste_queue.clear()
+    app.paste_gate.cancel_restore()
+    if pb.mem.pastes.len() > 0 { res.pasted = pb.mem.pastes[0].clone() }
+    res
+}
+
+test "a dead speech server hands the take to the local model at once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Threads.Live, hex_net.WakeNoop, hex_net.Live, ui.WindowHost, hex_host.AsrHost, hex_host.AudioHost, hex_host.HotkeyHost, hex_host.PasteHost, hex_host.CleanupHost, hex_host.StatusHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-remote-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = history_open_memory()?
+        defer { bsqlite.Database.close(move db) }
+        let app = remote_live_app(mut db, tmp.path(), "ws://127.0.0.1:1/v1/stream", "")
+        // Loud enough to count as speech; plain silence would be dropped before any decode.
+        let buzz = [if (i / 40) % 2 == 0 { 0.4f32 } else { -0.4f32 } for i in 0..9_600u64]
+        let res = remote_live_take(mut app, buzz, 0, mut db)
+        // No model is installed in this test, which is how the local path shows itself.
+        assert res.shown == "No speech model installed" && res.pasted == ""
+        assert res.release_to_paste_ms < 700
+        assert !app.machine.is_active() && app.remote.gen == 0
+    }
+}
+
+priv fn remote_live_app(mut db: bsqlite.Database, home: str, speech: str, cleanup: str) -> LiveRuntime
+    needs { hex_host.AsrHost, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+{
+    let app = lapi_new_live_app(mut db, home)
+    app.machine = DictationMachine.new(DictationConfig.default())
+    save_setting_quiet(mut db, "remote_speech", "1")
+    save_setting_quiet(mut db, "remote_speech_url", speech)
+    save_setting_quiet(mut db, "remote_cleanup", "1")
+    save_setting_quiet(mut db, "remote_cleanup_url", cleanup)
+    save_setting_quiet(mut db, "remote_cleanup_styling", "casual")
+    app.remote.settings = load_remote_settings(mut db)
+    sync_live_preview_mode(mut app)
+    app
+}
+
+test "real servers: a take is heard, cleaned and pasted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Threads.Live, hex_net.WakeNoop, hex_net.Live, ui.WindowHost, hex_host.AsrHost, hex_host.AudioHost, hex_host.HotkeyHost, hex_host.PasteHost, hex_host.CleanupHost, hex_host.StatusHost } {
+        let speech = env_or("HEX_REMOTE_SPEECH_URL", "")
+        if speech.len() == 0 { return }
+        let bytes = std.sys.Fs.read(env_or("HEX_REMOTE_WAV", ""))?
+        let clip = wav_parse(bytes.view_of()).ok() ?? return assert false
+        assert clip.sample_rate == 16_000
+        let tmp = std.r#test.TempDir.with_prefix("bh-remote-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = history_open_memory()?
+        defer { bsqlite.Database.close(move db) }
+        let app = remote_live_app(mut db, tmp.path(), speech, env_or("HEX_REMOTE_CLEANUP_URL", ""))
+        let pauses: Vec<u64> = [0, 900]
+        let report = ""
+        for pause in pauses {
+            let r = remote_live_take(mut app, clip.samples, pause, mut db)
+            report.push("pause=${pause} partials=${r.partials} wait_ms=${r.release_to_paste_ms} kept=${r.kept}\n${r.pasted}\n")
+            assert r.partials > 2 && r.pasted.len() > 0
+            host_sleep_ms(200)
+        }
+        let out = env_or("HEX_REMOTE_OUT", "")
+        if out.len() > 0 { std.sys.write_text(out, report)? }
+    }
+}

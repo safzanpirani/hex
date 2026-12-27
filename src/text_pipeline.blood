@@ -309,6 +309,20 @@ priv fn process_transcript(
     apply_continuation(cont, replaced, activity_rev, app_bundle)
 }
 
+/// For text a cleanup server already wrote in the chosen style: keeps its capitals and punctuation,
+/// restores the user's spellings and joins it to the previous dictation.
+priv fn process_cleaned_transcript(
+    raw: str,
+    rules: [Replacement],
+    cont: ContinuationState,
+    activity_rev: u64,
+    app_bundle: str,
+) -> str {
+    let text = apply_replacements(raw.trim(), rules)
+    if !cont.has_prev || cont.last_activity_rev != activity_rev || cont.last_app_bundle != app_bundle { return text }
+    apply_continuation(cont, text, activity_rev, app_bundle)
+}
+
 /// Serializes replacement rules into the canonical `settings` string (`find=>replace\n...`).
 priv fn serialize_replacements_setting(rules: [Replacement]) -> str {
     let out = ""

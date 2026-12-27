@@ -15,6 +15,8 @@ test "updater_is_eligible strictly gates to replaceable non-translocated anomaly
     assert !updater_is_eligible("anomaly.hex", "Hex.app", "4.0.0-beta.1", true)
     assert !updater_is_eligible("anomaly.hex", "/Applications/Hex.app", "0.0.0-dev+local", true)
     assert !updater_is_eligible("anomaly.hex", "/Applications/Hex.app", "not-a-version", true)
+    // Fork builds carry `+fork`, or upstream's next release would replace them.
+    assert !updater_is_eligible("anomaly.hex", "/Applications/Hex.app", "4.0.0-beta.6+fork", true)
 }
 
 test "updater_config pins hex/desktop beta URL and exact notarized signing requirement" {

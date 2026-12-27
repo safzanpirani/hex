@@ -1,0 +1,307 @@
+/// Remote speech and HTTP: address rules, framing, and whole exchanges with a scripted server.
+namespace hex_net
+
+test "remote addresses: only literal loopback and Tailscale hosts" {
+    let u = remote_url_parse(" ws://100.101.102.103:8096/v1/stream ", "ws").ok() ?? return assert false
+    assert u.authority == "100.101.102.103:8096"
+    assert u.path == "/v1/stream"
+    assert u.addr.port() == 8096
+    let bare = remote_url_parse("http://localhost", "http").ok() ?? return assert false
+    assert bare.path == "/"
+    assert bare.addr.port() == 80
+    let six = remote_url_parse("http://[fd7a:115c:a1e0::1]:81/v1", "http").ok() ?? return assert false
+    assert six.addr.port() == 81
+    let bad: Vec<str> = ["", "http://", "https://100.64.0.1/", "ws://100.64.0.1/", "http://100.128.0.1/", "http://100.63.0.1/", "http://192.168.1.2/", "http://example.com/", "http://127.0.0.1:0/", "http://127.0.0.1:70000/", "http://127.0.0.1:x/", "http://[::1/", "http://[::2]/", "http://a@127.0.0.1/", "http://127.0.0.1/a b", "http://127.0.0.1/\r\nX: y"]
+    for b in bad {
+        assert remote_url_parse(b, "http") is .Err
+    }
+}
+
+test "websocket frames: lengths, masking and refusals" {
+    let mask: [u8; 4] = [1, 2, 3, 4]
+    let sizes: Vec<u64> = [0, 1, 125, 126, 65_535, 65_536]
+    for n in sizes {
+        let body = Vec.filled<u8>(n, 0x5a)
+        let f = ws_client_frame(WS_OP_BINARY, body.view_of(), mask)
+        let head: u64 = if n < 126 { 6 } else if n < 65_536 { 8 } else { 14 }
+        assert f.len() == head + n
+        assert f.byte(0) == 0x82
+        if n > 2 { assert f.byte(head + 2) == 0x5a ^ 3 }
+        // The server's own frame of that size is the same without the mask.
+        let srv = std.bytes.Bytes.new()
+        srv.push_byte(0x82)
+        srv.push_byte(f.byte(1) & 0x7f)
+        srv.push_bytes(f.view_of()[2..(head - 4)])
+        srv.push_bytes(body.view_of())
+        assert ws_next_frame(srv.view_of()) == WsFrame.Frame { fin: true, op: WS_OP_BINARY, from: head - 4, to: head - 4 + n }
+        if n > 0 { assert ws_next_frame(srv.view_of()[0..(srv.len() - 1)]) == WsFrame.NeedMore }
+    }
+    let masked: [u8; 2] = [0x81, 0x80]
+    assert ws_next_frame(masked) == WsFrame.Bad
+    let compressed: [u8; 2] = [0xc1, 0]
+    assert ws_next_frame(compressed) == WsFrame.Bad
+    let long_ping: [u8; 2] = [0x89, 126]
+    assert ws_next_frame(long_ping) == WsFrame.Bad
+    let huge: [u8; 10] = [0x82, 127, 255, 255, 255, 255, 255, 255, 255, 255]
+    assert ws_next_frame(huge) == WsFrame.Bad
+    // RFC 6455, section 1.3.
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "remote speech messages: vocabulary limits and event scope" {
+    assert !rs_start_message([]).contains("vocabulary")
+    assert rs_start_message(["Hex", " Hex ", "", "a\"b"]).ends_with(",\"vocabulary\":[\"Hex\",\"a\\\"b\"]}")
+    let many = [std.text.show(i) for i in 0..600u64]
+    let capped = rs_start_message(many)
+    assert capped.contains("\"511\"") && !capped.contains("\"512\"")
+    let pcm: Vec<u8> = []
+    let samples: [f32; 4] = [1.0, -1.0, 0.0, 9.0]
+    push_pcm16(mut pcm, samples)
+    let want: Vec<u8> = [0xff, 0x7f, 0x01, 0x80, 0, 0, 0xff, 0x7f]
+    assert pcm == want
+
+    assert rs_kind("{\"type\":\"ready\",\"protocol_version\":2,\"utterance_id\":\"a\"}", "") == "ready"
+    assert rs_kind("{\"type\":\"ready\",\"protocol_version\":1,\"utterance_id\":\"a\"}", "") == "failed"
+    assert rs_kind("{\"type\":\"error\",\"terminal\":false,\"code\":\"server_busy\"}", "") == "failed"
+    assert rs_kind("{\"type\":\"error\",\"terminal\":false,\"code\":\"invalid_json\"}", "a") == "ignore"
+    assert rs_kind("{\"type\":\"error\",\"terminal\":true,\"utterance_id\":\"a\"}", "a") == "failed"
+    assert rs_kind("{\"type\":\"partial\",\"utterance_id\":\"b\",\"text\":\"x\"}", "a") == "ignore"
+    assert rs_kind("{\"type\":\"final\",\"utterance_id\":\"a\",\"text\":\"x\"}", "a") == "final"
+    assert rs_kind("{\"type\":\"final\",\"utterance_id\":\"a\"}", "a") == "failed"
+}
+
+priv fn rs_kind(msg: str, id: str) -> str {
+    let raw = std.bytes.of_str(msg)
+    match (try rs_parse(raw.view_of(), id)) {
+        .Err(_) => "bad"
+        .Ok(m) => match m {
+            .Ignore => "ignore"
+            .Ready { .. } => "ready"
+            .Partial { .. } => "partial"
+            .Final { .. } => "final"
+            .Failed { .. } => "failed"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FakeServer {
+    /// Answers each upload with a partial and `end` with a final text.
+    Works
+    /// Accepts and never says a word.
+    Silent
+    /// Drops the connection after the first audio.
+    Drops
+}
+
+priv linear struct FakeArg {
+    priv listen_fd: std.os.Fd
+    priv how: FakeServer
+}
+
+priv fn fake_text(mut p: std.sys.Poller, mut evs: Vec<std.sys.PollEvent>, fd: std.os.Fd, msg: str, stop: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let f = std.bytes.Bytes.new()
+    f.push_byte(0x81)
+    if msg.len() < 126 {
+        f.push_byte(msg.len().to_u8())
+    } else {
+        f.push_byte(126)
+        f.push_u16_be(msg.len().to_u16())
+    }
+    f.push_str(msg)
+    let _ = send_all_until(mut p, mut evs, fd, IO_TOKEN_RAW, f.view_of(), deadline_after_ns(2_000_000_000), 500_000_000, false, stop)
+}
+
+/// Returns the audio bytes it got.
+priv fn fake_speech_server(move arg: FakeArg) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let FakeArg { listen_fd, how } = move arg
+    defer std.sys.Net.close_quiet(move listen_fd)
+    let p_res = try std.sys.Poll.open()
+    let p = match move p_res {
+        .Ok(poller) => poller
+        .Err(_) => return 0
+    }
+    defer close_poller_quiet(mut p)
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+    let no_stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move no_stop)
+    let dl = deadline_after_ns(4_000_000_000)
+    if !(wait_fd_once(mut p, mut evs, listen_fd, IO_TOKEN_RAW, false, false, dl, 500_000_000, false, no_stop) is .Ready) { return 0 }
+    let acc = try std.sys.Net.accept_nonblocking(listen_fd)
+    let fd = match move acc {
+        .Ok(f) => f
+        .Err(_) => return 0
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    while find_header_end(rx.view_of(), 0, rx.len()) is .None {
+        if !(recv_some_until(mut p, mut evs, fd, IO_TOKEN_RAW, mut rx, 4096, dl, 500_000_000, false, no_stop) is .Bytes) { return 0 }
+    }
+    let head = std.text.from_utf8_lossy(rx.view_of())
+    let at = (std.text.find_from(head, "Sec-WebSocket-Key: ", 0) catch { NotFound => return 0 }) + 19
+    let reply = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nsec-websocket-accept: ${ws_accept_key(head[at..(at + 24)])}\r\n\r\n")
+    let _ = send_all_until(mut p, mut evs, fd, IO_TOKEN_RAW, reply.view_of(), dl, 500_000_000, false, no_stop)
+    rx.clear()
+    let heard: u64 = 0
+    loop {
+        // Unmask by hand: the codec under test only reads server frames.
+        while rx.len() >= 6 {
+            let b = rx.view_of()
+            let short = (b[1] & 0x7f).to_u64()
+            let from: u64 = if short == 126 { 8 } else { 6 }
+            if b.len() < from { break }
+            let n = if short == 126 { b[2].to_u64() * 256 + b[3].to_u64() } else { short }
+            if b.len() < from + n { break }
+            let op = b[0] & 0x0f
+            let body = [b[from + i] ^ b[from - 4 + (i & 3)] for i in 0..n]
+            rx.consume(from + n)
+            if how == FakeServer.Silent { continue }
+            if op == WS_OP_BINARY {
+                heard += n
+                if how == FakeServer.Drops { return heard }
+                fake_text(mut p, mut evs, fd, "{\"type\":\"partial\",\"utterance_id\":\"u1\",\"revision\":${heard},\"text\":\"hello wor\",\"committed\":\"hello\"}", no_stop)
+                fake_text(mut p, mut evs, fd, "{\"type\":\"partial\",\"utterance_id\":\"u1\",\"revision\":1,\"text\":\"stale\",\"committed\":\"stale\"}", no_stop)
+            } else {
+                let msg = std.text.from_utf8_lossy(body.view_of())
+                if msg.contains("\"start\"") { fake_text(mut p, mut evs, fd, "{\"type\":\"ready\",\"protocol_version\":2,\"utterance_id\":\"u1\",\"queued\":false}", no_stop) }
+                if msg.contains("\"end\"") {
+                    fake_text(mut p, mut evs, fd, "{\"type\":\"final\",\"utterance_id\":\"u1\",\"text\":\"Hello world.\"}", no_stop)
+                    return heard
+                }
+            }
+        }
+        if !(recv_some_until(mut p, mut evs, fd, IO_TOKEN_RAW, mut rx, 65_536, dl, 500_000_000, false, no_stop) is .Bytes) { return heard }
+    }
+}
+
+priv fn next_speech(max_ms: u64) -> Option<RemoteSpeechEvent> needs { std.sys.Clock, RemoteSpeech } {
+    let dl = deadline_after_ns(ms_to_ns_sat(max_ms))
+    while remaining_ns(dl) > 0 {
+        if RemoteSpeech.poll() is .Some(ev) { return .Some(ev) }
+        sleep_ms(1)
+    }
+    .None
+}
+
+/// Runs one 100 ms dictation; answers the last event's name, its text and the bytes the server heard.
+priv fn dictate(how: FakeServer) -> (str, str, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads, RemoteSpeech } fails { std.sys.IoError }
+{
+    let lfd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    let port = std.sys.Net.local_port(lfd) catch {
+        e => {
+            std.sys.Net.close_quiet(move lfd)
+            fail e
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(lfd, true)
+    let th = match std.sys.Thread.spawn(FakeArg { listen_fd: move lfd, how }, std.sys.Thread.Options {}, { move a => fake_speech_server(move a) }) {
+        .Ok(t) => t
+        .Err(e) => {
+            let FakeArg { listen_fd, .. } = move e.arg
+            std.sys.Net.close_quiet(move listen_fd)
+            fail e.error
+        }
+    }
+    let kind = "none"
+    let text = ""
+    if remote_url_parse("ws://127.0.0.1:${port}/v1/stream", "ws") is .Ok(url) {
+        assert RemoteSpeech.begin(7, url, "", ["Hex"])
+        let pcm = Vec.filled<f32>(1600, 0.25)
+        // Audio spoken before the server is ready is kept for it.
+        assert RemoteSpeech.feed(7, pcm.view_of())
+        assert !RemoteSpeech.feed(6, pcm.view_of())
+        while next_speech(4000) is .Some(ev) {
+            match ev {
+                .Ready { gen, .. } => { assert gen == 7 }
+                .Partial { text: t, stable, .. } => {
+                    assert t == "hello wor" && stable == "hello"
+                    let _ = RemoteSpeech.finish(7)
+                }
+                .Final { text: t, .. } => {
+                    kind = "final"
+                    text = t
+                    break
+                }
+                .Failed { reason, .. } => {
+                    kind = "failed"
+                    text = reason
+                    break
+                }
+            }
+        }
+        assert !RemoteSpeech.finish(7)
+    }
+    (kind, text, std.sys.Thread.join(move th))
+}
+
+test "remote speech: a dictation arrives whole, and every failure is reported once" {
+    provide { std.sys.Host, std.sys.Threads.Live, WakeNoop, RemoteSpeechLive } {
+        assert (try dictate(.Works)).ok() == .Some(("final", "Hello world.", 3200u64))
+        assert (try dictate(.Drops)).ok() == .Some(("failed", "the server closed the connection", 3200u64))
+        let t0 = std.sys.Clock.now()
+        assert (try dictate(.Silent)).ok() == .Some(("failed", "the server did not answer in time", 0u64))
+        assert std.sys.Clock.now() - t0 < 1_800_000_000
+        // Nothing listens there.
+        if remote_url_parse("ws://127.0.0.1:1/", "ws") is .Ok(url) {
+            assert RemoteSpeech.begin(8, url, "", [])
+            assert next_speech(2000) is .Some(.Failed { gen: 8, .. })
+            assert RemoteSpeech.begin(9, url, "", [])
+            RemoteSpeech.cancel(9)
+            assert next_speech(200) is .None
+        }
+    }
+}
+
+test "remote http: answers arrive, and a newer request replaces a running one" {
+    provide { std.sys.Host, std.sys.Threads.Live, WakeNoop, RemoteHttpLive } {
+        assert (try post_to_fake()).ok() == .Some(true)
+    }
+}
+
+priv fn post_to_fake() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads, RemoteHttp } fails { std.sys.IoError } {
+    let lfd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    let port = std.sys.Net.local_port(lfd) catch {
+        e => {
+            std.sys.Net.close_quiet(move lfd)
+            fail e
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(lfd, true)
+    let arg = MockHttpArg { listen_fd: move lfd, part1: std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"), part2: [], delay_ms: 0 }
+    let th = match std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, { move a => mock_http_once(move a) }) {
+        .Ok(t) => t
+        .Err(e) => {
+            let MockHttpArg { listen_fd, .. } = move e.arg
+            std.sys.Net.close_quiet(move listen_fd)
+            fail e.error
+        }
+    }
+    let good = false
+    let body = std.bytes.of_str("{}")
+    if remote_url_parse("http://127.0.0.1:${port}/v1/x", "http") is .Ok(url) {
+        let id = RemoteHttp.submit(url, "secret", "application/json", body.view_of(), 2000)
+        let dl = deadline_after_ns(3_000_000_000)
+        while remaining_ns(dl) > 0 {
+            match RemoteHttp.poll(id) {
+                .Pending => sleep_ms(1)
+                .Done { status, body: b } => {
+                    good = status == 200 && std.text.from_utf8_lossy(b.view_of()) == "ok"
+                    break
+                }
+                .Failed { .. } => break
+            }
+        }
+        // The old id is spent, and a cancelled one is never answered.
+        good = good && RemoteHttp.poll(id) is .Failed
+        let a = RemoteHttp.submit(url, "", "application/json", body.view_of(), 2000)
+        let b = RemoteHttp.submit(url, "", "application/json", body.view_of(), 2000)
+        good = good && a != b && RemoteHttp.poll(a) is .Failed
+        RemoteHttp.cancel(b)
+        good = good && RemoteHttp.poll(b) is .Failed
+    }
+    let seen = std.sys.Thread.join(move th)
+    good && seen.starts_with("POST /v1/x HTTP/1.1\r\n") && seen.contains("Authorization: Bearer secret\r\n") && seen.contains("Content-Length: 2\r\n")
+}

@@ -1,0 +1,232 @@
+/// One cancellable HTTP request at a time to the user's own cleanup or speech server.
+///
+/// `submit` never blocks and replaces a request that still runs: closing its connection makes the
+/// server stop writing an answer nobody needs.
+namespace hex_net
+
+priv const RH_TIMEOUT_MAX_MS: u64 = 60_000
+
+/// Outcome of `RemoteHttp.poll`.
+pub enum RemoteHttpResult {
+    Pending
+    Done { status: u64, body: Vec<u8> }
+    /// Also answers a replaced, cancelled or unknown request.
+    Failed { error: HttpError }
+}
+
+pub shareable service RemoteHttp {
+    /// Posts `body`, replacing any earlier request. `token` may be empty. Answers `0` when no worker runs.
+    fn submit(url: RemoteUrl, token: str, content_type: str, body: [u8], timeout_ms: u64) -> u64
+    fn poll(id: u64) -> RemoteHttpResult
+    fn cancel(id: u64)
+}
+
+priv struct RhJob {
+    priv id: u64
+    priv url: RemoteUrl
+    priv token: str
+    priv content_type: str
+    priv body: Vec<u8>
+    priv timeout_ms: u64
+}
+
+priv linear struct RhShared {
+    priv shutdown: bool
+    priv alive: bool
+    priv seq: u64
+    /// The request somebody still waits for.
+    priv wanted: u64
+    priv job: Option<RhJob>
+    priv outcome: Option<Result<HttpResponse, HttpError>>
+    priv waker: Option<std.sys.Waker>
+}
+
+priv linear struct RhWorkerArg {
+    priv poller: std.sys.Poller
+    priv shared: std.sync.Shared<std.sync.Mutex<RhShared>>
+    priv stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn rh_new_shared() -> std.sync.Shared<std.sync.Mutex<RhShared>> {
+    std.sync.Shared.new_mutex(RhShared { shutdown: false, alive: false, seq: 0, wanted: 0, job: .None, outcome: .None, waker: .None })
+}
+
+priv fn rh_release_shared(move sh: std.sync.Shared<std.sync.Mutex<RhShared>>) {
+    std.sync.Shared.release_mutex_with(move sh, { move s =>
+        let RhShared { waker, .. } = move s
+        release_opt_waker(move waker)
+    })
+}
+
+priv fn rh_share_waker(s: RhShared) -> Option<std.sys.Waker> {
+    match s.waker {
+        .Some(w) => .Some(w.share())
+        .None => .None
+    }
+}
+
+priv fn rh_run(
+    mut p: std.sys.Poller,
+    mut evs: Vec<std.sys.PollEvent>,
+    job: RhJob,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<HttpResponse, HttpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tmo = if job.timeout_ms > RH_TIMEOUT_MAX_MS { RH_TIMEOUT_MAX_MS } else { job.timeout_ms }
+    let deadline = deadline_after_ns(ms_to_ns_sat(tmo))
+    let fd = match remote_connect(mut p, mut evs, job.url.addr, deadline, stop) {
+        .Some(f) => f
+        .None => return .Err(.Connect)
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let hdr = std.bytes.Bytes.with_capacity(256 + job.url.path.len() + job.token.len())
+    hdr.push_str("POST ${job.url.path} HTTP/1.1\r\nHost: ${job.url.authority}\r\n")
+    if job.token.len() > 0 { hdr.push_str("Authorization: Bearer ${job.token}\r\n") }
+    hdr.push_str("Content-Type: ${job.content_type}\r\nContent-Length: ${job.body.len()}\r\nConnection: close\r\n\r\n")
+    http_exchange(mut p, mut evs, fd, mut hdr, job.body.view_of(), deadline, LOOPBACK_ASYNC_RESP_CAP, true, stop)
+}
+
+priv fn rh_worker_main(move arg: RhWorkerArg) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Wake } {
+    let RhWorkerArg { poller, shared, stop } = move arg
+    let p = move poller
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        let (quit, job) = std.sync.Shared.with_mutex(shared, { mut s =>
+            // Cleared under the lock, so a later `submit` or `cancel` always wins.
+            if !s.shutdown { store_bool(stop, false) }
+            (s.shutdown, std.mem.replace(mut s.job, .None))
+        })
+        if quit { break }
+        match job {
+            .None => {
+                let wr = try std.sys.Poll.wait(mut p, mut evs, .None)
+                if wr is .Err(e) && !is_interrupted(e) { break }
+            }
+            .Some(j) => {
+                let res = rh_run(mut p, mut evs, j, stop)
+                std.sync.Shared.with_mutex(shared, { mut s => if s.wanted == j.id { s.outcome = .Some(res) } })
+                Wake.wake()
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(shared, { mut s => s.alive = false })
+    close_poller_quiet(mut p)
+    rh_release_shared(move shared)
+    std.sync.Shared.release_atomic(move stop)
+    0
+}
+
+priv fn rh_spawn_worker(shared: std.sync.Shared<std.sync.Mutex<RhShared>>, stop: std.sync.Shared<std.sync.Atomic<bool>>)
+    -> std.sync.Shared<std.sync.Mutex<Option<std.sys.Thread<u64>>>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads, Wake }
+{
+    let p_res = try std.sys.Poll.open()
+    let p = match move p_res {
+        .Ok(poller) => poller
+        .Err(_) => return std.sync.Shared.new_mutex(.None)
+    }
+    let w_res = try std.sys.Poller.waker(mut p, std.sys.Token { raw: WAKE_TOKEN_RAW })
+    let waker = match move w_res {
+        .Ok(w) => w
+        .Err(_) => {
+            close_poller_quiet(mut p)
+            return std.sync.Shared.new_mutex(.None)
+        }
+    }
+    let prev = std.sync.Shared.with_mutex(shared, { mut s =>
+        s.alive = true
+        std.mem.replace(mut s.waker, .Some(waker.share()))
+    })
+    release_opt_waker(move prev)
+    std.sys.Waker.release(move waker)
+    let arg = RhWorkerArg { poller: move p, shared: shared.share(), stop: stop.share() }
+    let opts = std.sys.Thread.Options { name: .Some("hex-remote-http") }
+    let th: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(move arg, opts, { move a => rh_worker_main(move a) }) {
+        .Ok(t) => .Some(move t)
+        .Err(err) => {
+            let RhWorkerArg { poller: p2, shared: s2, stop: st2 } = move err.arg
+            let pm = move p2
+            close_poller_quiet(mut pm)
+            std.sync.Shared.with_mutex(s2, { mut s => s.alive = false })
+            rh_release_shared(move s2)
+            std.sync.Shared.release_atomic(move st2)
+            .None
+        }
+    }
+    std.sync.Shared.new_mutex(move th)
+}
+
+priv fn rh_shutdown(
+    shared: std.sync.Shared<std.sync.Mutex<RhShared>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move th_box: std.sync.Shared<std.sync.Mutex<Option<std.sys.Thread<u64>>>>,
+) {
+    let w = std.sync.Shared.with_mutex(shared, { mut s =>
+        s.shutdown = true
+        store_bool(stop, true)
+        std.mem.replace(mut s.waker, .None)
+    })
+    wake_and_release(move w)
+    std.sync.Shared.release_mutex_with(move th_box, { move slot => join_opt_thread(move slot) })
+}
+
+pub layer RemoteHttpLive: RemoteHttp
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads, Wake }
+{
+    let shared: std.sync.Shared<std.sync.Mutex<RhShared>> = rh_new_shared()
+    defer rh_release_shared(move shared)
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    defer drop_atomic_bool(move stop)
+    let th: std.sync.Shared<std.sync.Mutex<Option<std.sys.Thread<u64>>>> = rh_spawn_worker(shared, stop)
+    defer rh_shutdown(shared, stop, move th)
+
+    fn submit(url: RemoteUrl, token: str, content_type: str, body: [u8], timeout_ms: u64) -> u64 {
+        let job = RhJob { id: 0, url: url.clone(), token: token.clone(), content_type: content_type.clone(), body: slice_to_vec(body, 0, body.len()), timeout_ms }
+        let (id, w) = std.sync.Shared.with_mutex(shared, { mut s =>
+            if s.alive && !s.shutdown {
+                let id = next_nonzero_id(mut s.seq)
+                job.id = id
+                s.wanted = id
+                s.job = .Some(job)
+                s.outcome = .None
+                store_bool(stop, true)
+                (id, rh_share_waker(s))
+            } else {
+                (0u64, Option<std.sys.Waker>.None)
+            }
+        })
+        wake_and_release(move w)
+        id
+    }
+    fn poll(id: u64) -> RemoteHttpResult {
+        std.sync.Shared.with_mutex(shared, { mut s =>
+            if id == 0 || s.wanted != id {
+                RemoteHttpResult.Failed { error: .Invalid }
+            } else {
+                match std.mem.replace(mut s.outcome, .None) {
+                    .None => .Pending
+                    .Some(res) => {
+                        s.wanted = 0
+                        match res {
+                            .Ok(resp) => .Done { status: resp.status, body: resp.body }
+                            .Err(e) => .Failed { error: e }
+                        }
+                    }
+                }
+            }
+        })
+    }
+    fn cancel(id: u64) {
+        let w = std.sync.Shared.with_mutex(shared, { mut s =>
+            if id == 0 || s.wanted != id {
+                Option<std.sys.Waker>.None
+            } else {
+                s.wanted = 0
+                s.job = .None
+                s.outcome = .None
+                store_bool(stop, true)
+                rh_share_waker(s)
+            }
+        })
+        wake_and_release(move w)
+    }
+}

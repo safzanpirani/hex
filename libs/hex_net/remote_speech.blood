@@ -1,0 +1,522 @@
+/// Streams a dictation to a stream-asr server (WebSocket protocol v2) while it is recorded.
+///
+/// One worker thread owns the socket. `begin`, `feed`, `finish` and `cancel` never block, and any
+/// failure ends in one `Failed` event so the caller can transcribe the kept recording locally.
+namespace hex_net
+
+priv const RS_PROTOCOL: u64 = 2
+/// Connect, upgrade and `ready` together: an unreachable server must not cost more.
+priv const RS_READY_NS: u64 = 1_000_000_000
+priv const RS_WRITE_NS: u64 = 1_000_000_000
+/// From the release to the final text.
+pub const REMOTE_SPEECH_FINISH_NS: u64 = 2_500_000_000
+/// Added when another session held the server at the start.
+pub const REMOTE_SPEECH_QUEUED_NS: u64 = 5_000_000_000
+/// About four seconds of audio.
+priv const RS_MAX_UNSENT: u64 = 128 * 1024
+priv const RS_MAX_TERMS: u64 = 512
+priv const RS_MAX_TERM_BYTES: u64 = 16 * 1024
+
+pub enum RemoteSpeechEvent {
+    /// The server took the dictation; `queued` when it still serves another one.
+    Ready { gen: u64, queued: bool }
+    /// `text` is everything heard so far and `stable` the part that no longer changes.
+    Partial { gen: u64, text: str, stable: str }
+    Final { gen: u64, text: str, elapsed_us: u64 }
+    Failed { gen: u64, reason: str }
+}
+
+pub shareable service RemoteSpeech {
+    /// Starts dictation `gen`, ending any earlier one. `token` may be empty.
+    fn begin(gen: u64, url: RemoteUrl, token: str, vocabulary: Vec<str>) -> bool
+    /// Adds 16 kHz mono samples.
+    fn feed(gen: u64, pcm: [f32]) -> bool
+    /// No more samples follow; the final text is wanted.
+    fn finish(gen: u64) -> bool
+    fn cancel(gen: u64)
+    fn poll() -> Option<RemoteSpeechEvent>
+}
+
+priv struct RsStart {
+    priv url: RemoteUrl
+    priv token: str
+    priv vocabulary: Vec<str>
+}
+
+priv linear struct RsShared {
+    priv shutdown: bool
+    priv alive: bool
+    /// The dictation `begin` named last; `0` when none is wanted.
+    priv gen: u64
+    priv start: Option<RsStart>
+    priv unsent: Vec<u8>
+    priv finished: bool
+    priv ready: Option<bool>
+    priv partial: Option<(str, str)>
+    priv outcome: Option<Result<(str, u64), str>>
+    priv waker: Option<std.sys.Waker>
+}
+
+priv linear struct RsWorkerArg {
+    priv poller: std.sys.Poller
+    priv shared: std.sync.Shared<std.sync.Mutex<RsShared>>
+    priv stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn rs_new_shared() -> std.sync.Shared<std.sync.Mutex<RsShared>> {
+    std.sync.Shared.new_mutex(RsShared {
+        shutdown: false,
+        alive: false,
+        gen: 0,
+        start: .None,
+        unsent: [],
+        finished: false,
+        ready: .None,
+        partial: .None,
+        outcome: .None,
+        waker: .None,
+    })
+}
+
+priv fn rs_release_shared(move sh: std.sync.Shared<std.sync.Mutex<RsShared>>) {
+    std.sync.Shared.release_mutex_with(move sh, { move s =>
+        let RsShared { waker, .. } = move s
+        release_opt_waker(move waker)
+    })
+}
+
+priv fn rs_share_waker(s: RsShared) -> Option<std.sys.Waker> {
+    match s.waker {
+        .Some(w) => .Some(w.share())
+        .None => .None
+    }
+}
+
+priv fn rs_reset(mut s: RsShared, gen: u64) {
+    s.gen = gen
+    s.start = .None
+    s.unsent = []
+    s.finished = false
+    s.ready = .None
+    s.partial = .None
+    s.outcome = .None
+}
+
+priv fn push_pcm16(mut out: Vec<u8>, pcm: [f32]) {
+    for x in pcm {
+        let v = if std.f32.is_finite(x) { std.f32.clamp(x, -1.0, 1.0) } else { 0.0f32 }
+        let u = (std.f32.round(v * 32_767.0) + 65_536.0).to_u32() & 0xffff
+        out.push((u & 0xff).to_u8())
+        out.push((u >> 8).to_u8())
+    }
+}
+
+/// The opening message, with at most as many vocabulary terms as the server takes.
+priv fn rs_start_message(vocabulary: Vec<str>) -> str {
+    let out = "{\"type\":\"start\",\"sample_rate\":16000,\"channels\":1,\"encoding\":\"pcm_s16le\""
+    let seen: Set<str> = Set.new()
+    let bytes: u64 = 0
+    for term in vocabulary {
+        let t = term.trim()
+        if t.len() == 0 || seen.len() >= RS_MAX_TERMS || bytes + t.len() > RS_MAX_TERM_BYTES { continue }
+        if !seen.insert(t.clone()) { continue }
+        bytes += t.len()
+        out.push(if seen.len() == 1 { ",\"vocabulary\":[" } else { "," })
+        out.push(std.json.encode<str>(t))
+    }
+    if seen.len() > 0 { out.push("]") }
+    out.push("}")
+    out
+}
+
+priv enum RsMessage {
+    Ignore
+    Ready { id: str, queued: bool }
+    Partial { text: str, stable: str, revision: Option<u64> }
+    Final { text: str }
+    Failed { reason: str }
+}
+
+/// Reads one server message for utterance `id` (empty before `ready`).
+priv fn rs_parse(msg: [u8], id: str) -> RsMessage fails { std.json.Bad } {
+    let c = std.json.Cursor.new(msg)
+    let kind = c.str_or("type", "")?
+    let whose = c.opt_str("utterance_id")? ?? ""
+    if kind == "ready" {
+        if id.len() > 0 { return .Failed { reason: "the server started a second time" } }
+        if c.u64_or("protocol_version", 0)? != RS_PROTOCOL { return .Failed { reason: "the server speaks another protocol version" } }
+        if whose.len() == 0 { return .Failed { reason: "the server named no utterance" } }
+        return .Ready { id: whose, queued: c.opt_bool("queued")? ?? false }
+    }
+    if kind == "error" {
+        // Before `ready` nothing runs, so every error is the end of the attempt.
+        let mine = (c.opt_bool("terminal")? ?? false) && whose == id
+        if id.len() > 0 && !mine { return .Ignore }
+        // Only a known short code may reach the log, never text the server wrote.
+        let code = c.opt_str("code")? ?? ""
+        return .Failed { reason: "the server answered ${rs_error_code(code)}" }
+    }
+    if id.len() == 0 || whose != id { return .Ignore }
+    if kind == "partial" {
+        let text = c.str_or("text", "")?
+        let stable = c.opt_str("committed")? ?? (c.opt_str("stable")? ?? "")
+        return .Partial { text, stable, revision: c.opt_u64("revision")? }
+    }
+    if kind == "final" {
+        let text = c.opt_str("text")? ?? return .Failed { reason: "the server sent no final text" }
+        return .Final { text }
+    }
+    if kind == "cancelled" { return .Failed { reason: "the server cancelled the dictation" } }
+    .Ignore
+}
+
+priv fn rs_error_code(code: str) -> str {
+    let known: Vec<str> = ["server_busy", "engine_unhealthy", "session_too_long", "idle_timeout", "queue_timeout", "lease_timeout", "finalize_timeout", "inference_timeout", "inference_error", "invalid_vocabulary", "start_error"]
+    if known.contains(code) { code.clone() } else { "an error" }
+}
+
+/// What the socket loop does next.
+priv struct RsWork {
+    priv audio: Vec<u8>
+    priv finish: bool
+}
+
+priv fn rs_take_work(shared: std.sync.Shared<std.sync.Mutex<RsShared>>, gen: u64) -> Option<RsWork> {
+    std.sync.Shared.with_mutex(shared, { mut s =>
+        if s.shutdown || s.gen != gen {
+            Option<RsWork>.None
+        } else {
+            Option.Some(RsWork { audio: std.mem.replace(mut s.unsent, []), finish: s.finished })
+        }
+    })
+}
+
+/// Waits for the socket or a wake from `feed`, `finish`, `cancel` or shutdown.
+priv fn rs_wait(mut p: std.sys.Poller, mut evs: Vec<std.sys.PollEvent>, fd: std.os.Fd, timeout_ns: u64) -> bool
+    needs { std.sys.Poll }
+{
+    let raw = fd.borrow().raw_fd()
+    let reg = try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: IO_TOKEN_RAW }, std.sys.Interest.of(.Readable))
+    if reg is .Err { return false }
+    let res = try std.sys.Poll.wait(mut p, mut evs, .Some(timeout_ns))
+    deregister_quiet(mut p, raw)
+    match res {
+        .Ok(_) => true
+        .Err(e) => is_interrupted(e)
+    }
+}
+
+priv fn rs_send(
+    mut p: std.sys.Poller,
+    mut evs: Vec<std.sys.PollEvent>,
+    fd: std.os.Fd,
+    op: u8,
+    payload: [u8],
+    deadline_ns: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let mask = (try std.sys.Random.bytes(4)).ok() ?? return false
+    let frame = ws_client_frame(op, payload, mask.view_of())
+    send_all_until(mut p, mut evs, fd, IO_TOKEN_RAW, frame.view_of(), deadline_ns, RS_WRITE_NS, true, stop)
+}
+
+/// Upgrades the connection; bytes after the response head stay in `rx`.
+priv fn rs_upgrade(
+    mut p: std.sys.Poller,
+    mut evs: Vec<std.sys.PollEvent>,
+    fd: std.os.Fd,
+    start: RsStart,
+    mut rx: std.bytes.Bytes,
+    deadline_ns: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let nonce = (try std.sys.Random.bytes(16)).ok() ?? return .Err("no random bytes")
+    let key = b64(nonce.view_of())
+    let req = ws_upgrade_request(start.url, key, start.token)
+    let sent = send_all_until(mut p, mut evs, fd, IO_TOKEN_RAW, req.view_of(), deadline_ns, RS_WRITE_NS, true, stop)
+    req.zeroize()
+    if !sent { return .Err("could not reach the server") }
+    loop {
+        if find_header_end(rx.view_of(), 0, rx.len()) is .Some(at) {
+            if !ws_upgrade_accepted(rx.view_of(), at + 4, key) { return .Err("the server refused the stream") }
+            rx.consume(at + 4)
+            return .Ok(())
+        }
+        if rx.len() >= LOOPBACK_HDR_HEADROOM { return .Err("the server refused the stream") }
+        let got = recv_some_until(mut p, mut evs, fd, IO_TOKEN_RAW, mut rx, 4096, deadline_ns, RS_WRITE_NS, true, stop)
+        if !(got is .Bytes) { return .Err("the server did not answer in time") }
+    }
+}
+
+/// Runs one dictation to its final text. `.Err("")` means nobody waits for it any more.
+priv fn rs_session(
+    mut p: std.sys.Poller,
+    mut evs: Vec<std.sys.PollEvent>,
+    gen: u64,
+    start: RsStart,
+    shared: std.sync.Shared<std.sync.Mutex<RsShared>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(str, u64), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Wake } {
+    let deadline = deadline_after_ns(RS_READY_NS)
+    let fd = match remote_connect(mut p, mut evs, start.url.addr, deadline, stop) {
+        .Some(f) => f
+        .None => return .Err("could not reach the server")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    if rs_upgrade(mut p, mut evs, fd, start, mut rx, deadline, stop) is .Err(reason) { return .Err(reason) }
+    let hello = std.bytes.of_str(rs_start_message(start.vocabulary))
+    if !rs_send(mut p, mut evs, fd, WS_OP_TEXT, hello.view_of(), deadline, stop) { return .Err("could not reach the server") }
+
+    let id = ""
+    let queued = false
+    let ended_ns: u64 = 0
+    let last_revision: Option<u64> = .None
+    let message = std.bytes.Bytes.new()
+    let in_message = false
+    loop {
+        if load_bool(stop) { return .Err("") }
+        if id.len() > 0 && ended_ns == 0 {
+            let work = rs_take_work(shared, gen) ?? return .Err("")
+            if work.audio.len() > 0 && !rs_send(mut p, mut evs, fd, WS_OP_BINARY, work.audio.view_of(), deadline_after_ns(RS_WRITE_NS), stop) {
+                return .Err("the server stopped taking audio")
+            }
+            if work.finish {
+                ended_ns = std.sys.Clock.now()
+                deadline = ended_ns + REMOTE_SPEECH_FINISH_NS + (if queued { REMOTE_SPEECH_QUEUED_NS } else { 0 })
+                let end = std.bytes.of_str("{\"type\":\"end\",\"utterance_id\":${std.json.encode<str>(id)}}")
+                if !rs_send(mut p, mut evs, fd, WS_OP_TEXT, end.view_of(), deadline, stop) { return .Err("the server stopped taking audio") }
+            }
+        }
+        // Take everything that has arrived before waiting again.
+        let closed = false
+        loop {
+            match (try std.sys.Net.recv_upto(fd, mut rx, RECV_STEP_CAP)) {
+                .Ok(n) => {
+                    if n == 0 {
+                        closed = true
+                        break
+                    }
+                }
+                .Err(e) => {
+                    if is_interrupted(e) { continue }
+                    closed = !is_would_block(e)
+                    break
+                }
+            }
+        }
+        loop {
+            let (fin, op, from, to) = match ws_next_frame(rx.view_of()) {
+                .NeedMore => break
+                .Bad => return .Err("the server broke the protocol")
+                .Frame { fin, op, from, to } => (fin, op, from, to)
+            }
+            if op == WS_OP_PING {
+                let body = slice_to_vec(rx.view_of(), from, to)
+                if !rs_send(mut p, mut evs, fd, WS_OP_PONG, body.view_of(), deadline_after_ns(RS_WRITE_NS), stop) { return .Err("the connection was lost") }
+            } else if op == WS_OP_CLOSE {
+                return .Err("the server closed the connection")
+            } else if op != WS_OP_PONG {
+                if (op == WS_OP_CONT) != in_message || message.len() + (to - from) > WS_MAX_MESSAGE { return .Err("the server broke the protocol") }
+                message.push_bytes(rx.view_of()[from..to])
+                in_message = !fin
+                if fin {
+                    let parsed = (try rs_parse(message.view_of(), id)).ok() ?? return .Err("the server broke the protocol")
+                    message.clear()
+                    match parsed {
+                        .Ignore => {}
+                        .Failed { reason } => return .Err(reason)
+                        .Ready { id: bound, queued: q } => {
+                            id = bound
+                            queued = q
+                            std.sync.Shared.with_mutex(shared, { mut s => if s.gen == gen { s.ready = .Some(q) } })
+                            Wake.wake()
+                        }
+                        .Partial { text, stable, revision } => {
+                            let old = match (revision, last_revision) {
+                                (.Some(now), .Some(before)) => now <= before
+                                _ => false
+                            }
+                            if !old {
+                                if revision is .Some { last_revision = revision }
+                                std.sync.Shared.with_mutex(shared, { mut s => if s.gen == gen { s.partial = .Some((text.clone(), stable.clone())) } })
+                                Wake.wake()
+                            }
+                        }
+                        .Final { text } => {
+                            if ended_ns == 0 { return .Err("the server ended before the release") }
+                            return .Ok((text, (std.sys.Clock.now() - ended_ns) / 1000))
+                        }
+                    }
+                }
+            }
+            rx.consume(to)
+        }
+        if closed { return .Err("the server closed the connection") }
+        let waits = id.len() == 0 || ended_ns != 0
+        let left = if waits { remaining_ns(deadline) } else { RS_WRITE_NS }
+        if left == 0 { return .Err(if ended_ns == 0 { "the server did not answer in time" } else { "the final text did not come in time" }) }
+        if !rs_wait(mut p, mut evs, fd, left) { return .Err("the connection was lost") }
+    }
+}
+
+priv fn rs_worker_main(move arg: RsWorkerArg) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Wake }
+{
+    let RsWorkerArg { poller, shared, stop } = move arg
+    let p = move poller
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        let (quit, gen, start) = std.sync.Shared.with_mutex(shared, { mut s =>
+            // Cleared under the lock, so a later `begin` or `cancel` always wins.
+            if !s.shutdown { store_bool(stop, false) }
+            (s.shutdown, s.gen, std.mem.replace(mut s.start, .None))
+        })
+        if quit { break }
+        match start {
+            .None => {
+                let wr = try std.sys.Poll.wait(mut p, mut evs, .None)
+                if wr is .Err(e) && !is_interrupted(e) { break }
+            }
+            .Some(st) => {
+                let res = rs_session(mut p, mut evs, gen, st, shared, stop)
+                std.sync.Shared.with_mutex(shared, { mut s => if s.gen == gen { s.outcome = .Some(res) } })
+                Wake.wake()
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(shared, { mut s => s.alive = false })
+    close_poller_quiet(mut p)
+    rs_release_shared(move shared)
+    std.sync.Shared.release_atomic(move stop)
+    0
+}
+
+priv fn rs_spawn_worker(shared: std.sync.Shared<std.sync.Mutex<RsShared>>, stop: std.sync.Shared<std.sync.Atomic<bool>>)
+    -> std.sync.Shared<std.sync.Mutex<Option<std.sys.Thread<u64>>>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, Wake }
+{
+    let p_res = try std.sys.Poll.open()
+    let p = match move p_res {
+        .Ok(poller) => poller
+        .Err(_) => return std.sync.Shared.new_mutex(.None)
+    }
+    let w_res = try std.sys.Poller.waker(mut p, std.sys.Token { raw: WAKE_TOKEN_RAW })
+    let waker = match move w_res {
+        .Ok(w) => w
+        .Err(_) => {
+            close_poller_quiet(mut p)
+            return std.sync.Shared.new_mutex(.None)
+        }
+    }
+    let prev = std.sync.Shared.with_mutex(shared, { mut s =>
+        s.alive = true
+        std.mem.replace(mut s.waker, .Some(waker.share()))
+    })
+    release_opt_waker(move prev)
+    std.sys.Waker.release(move waker)
+    let arg = RsWorkerArg { poller: move p, shared: shared.share(), stop: stop.share() }
+    let opts = std.sys.Thread.Options { name: .Some("hex-remote-speech") }
+    let th: Option<std.sys.Thread<u64>> = match std.sys.Thread.spawn(move arg, opts, { move a => rs_worker_main(move a) }) {
+        .Ok(t) => .Some(move t)
+        .Err(err) => {
+            let RsWorkerArg { poller: p2, shared: s2, stop: st2 } = move err.arg
+            let pm = move p2
+            close_poller_quiet(mut pm)
+            std.sync.Shared.with_mutex(s2, { mut s => s.alive = false })
+            rs_release_shared(move s2)
+            std.sync.Shared.release_atomic(move st2)
+            .None
+        }
+    }
+    std.sync.Shared.new_mutex(move th)
+}
+
+priv fn rs_shutdown(
+    shared: std.sync.Shared<std.sync.Mutex<RsShared>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move th_box: std.sync.Shared<std.sync.Mutex<Option<std.sys.Thread<u64>>>>,
+) {
+    let w = std.sync.Shared.with_mutex(shared, { mut s =>
+        s.shutdown = true
+        store_bool(stop, true)
+        std.mem.replace(mut s.waker, .None)
+    })
+    wake_and_release(move w)
+    std.sync.Shared.release_mutex_with(move th_box, { move slot => join_opt_thread(move slot) })
+}
+
+pub layer RemoteSpeechLive: RemoteSpeech
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Threads, Wake }
+{
+    let shared: std.sync.Shared<std.sync.Mutex<RsShared>> = rs_new_shared()
+    defer rs_release_shared(move shared)
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    defer drop_atomic_bool(move stop)
+    let th: std.sync.Shared<std.sync.Mutex<Option<std.sys.Thread<u64>>>> = rs_spawn_worker(shared, stop)
+    defer rs_shutdown(shared, stop, move th)
+
+    fn begin(gen: u64, url: RemoteUrl, token: str, vocabulary: Vec<str>) -> bool {
+        let st = RsStart { url: url.clone(), token: token.clone(), vocabulary: vocabulary.clone() }
+        let (ok, w) = std.sync.Shared.with_mutex(shared, { mut s =>
+            let ok = s.alive && !s.shutdown && gen != 0
+            if ok {
+                rs_reset(mut s, gen)
+                s.start = .Some(st)
+                store_bool(stop, true)
+            }
+            (ok, rs_share_waker(s))
+        })
+        wake_and_release(move w)
+        ok
+    }
+    fn feed(gen: u64, pcm: [f32]) -> bool {
+        let (ok, w) = std.sync.Shared.with_mutex(shared, { mut s =>
+            let ok = s.gen == gen && gen != 0 && s.outcome is .None && s.unsent.len() + pcm.len() * 2 <= RS_MAX_UNSENT
+            if ok { push_pcm16(mut s.unsent, pcm) }
+            (ok, rs_share_waker(s))
+        })
+        wake_and_release(move w)
+        ok
+    }
+    fn finish(gen: u64) -> bool {
+        let (ok, w) = std.sync.Shared.with_mutex(shared, { mut s =>
+            let ok = s.gen == gen && gen != 0 && s.outcome is .None
+            if ok { s.finished = true }
+            (ok, rs_share_waker(s))
+        })
+        wake_and_release(move w)
+        ok
+    }
+    fn cancel(gen: u64) {
+        let w = std.sync.Shared.with_mutex(shared, { mut s =>
+            if s.gen != gen || gen == 0 {
+                Option<std.sys.Waker>.None
+            } else {
+                rs_reset(mut s, 0)
+                store_bool(stop, true)
+                rs_share_waker(s)
+            }
+        })
+        wake_and_release(move w)
+    }
+    fn poll() -> Option<RemoteSpeechEvent> {
+        std.sync.Shared.with_mutex(shared, { mut s =>
+            let gen = s.gen
+            if std.mem.replace(mut s.ready, .None) is .Some(queued) {
+                Option<RemoteSpeechEvent>.Some(.Ready { gen, queued })
+            } else if std.mem.replace(mut s.partial, .None) is .Some((text, stable)) {
+                .Some(.Partial { gen, text, stable })
+            } else if s.outcome is .Some(res) {
+                let ev: RemoteSpeechEvent = match res {
+                    .Ok((text, elapsed_us)) => .Final { gen, text: text.clone(), elapsed_us }
+                    .Err(reason) => .Failed { gen, reason: reason.clone() }
+                }
+                rs_reset(mut s, 0)
+                .Some(ev)
+            } else {
+                .None
+            }
+        })
+    }
+}

@@ -2,6 +2,8 @@
 
 # Blood Hex
 
+> This fork adds [your own speech and cleanup servers](FORK.md). Upstream's downloads do not include them.
+
 Hold **Option** to dictate, watch the words appear, then release to paste into the focused app. Blood Hex is the next-generation rewrite of Hex in [Blood](https://github.com/anomalyco/blood), using native GPU rendering (Metal on macOS, D3D12 on Windows, WebGPU/Vulkan on Linux) and [transcribe.cpp](https://github.com/anomalyco/transcribe.cpp) for local speech recognition.
 
 > This is the `blood` branch (Hex 4 beta). Looking for Hex 3 (Rust)? See the [`dev` branch](https://github.com/anomalyco/hex/tree/dev).

@@ -76,6 +76,7 @@ priv fn ctl_get_setting(app: LiveRuntime, key: str, mut db: bsqlite.Database) ->
         else if key == "live_words_max_width" { "${app.hud.live_words_max_width}" }
         else if key == "live_words_rim" { app.settings.live_words_rim.slug() }
         else if key == "capture_timer_seconds" { "${app.capture.settings.timer_seconds}" }
+        else if remote_key_spec(key) is .Some { app.remote.settings.get(key) }
         else { labs_get_setting(app.settings.labs, app.settings.labs_texts, key) ?? (load_text_setting(mut db, key) ?? "") }
     "${v}\n"
 }
@@ -128,6 +129,7 @@ priv fn ctl_set_setting(
     } else if key == "model_lang" {
         app.settings.model_lang = canon.clone()
         let _ = host_asr_set_language(asr, canon)
+        sync_live_preview_mode(mut app)
     } else if key == "streaming" {
         app.settings.user_streaming = canon == "1"
         sync_live_preview_mode(mut app)
@@ -149,6 +151,10 @@ priv fn ctl_set_setting(
         app.settings.stop_phrase_text = canon.clone()
         app.history.stop_phrase_text = canon.clone()
         app.settings.stop_detector.reset()
+    } else if remote_key_spec(key) is .Some {
+        app.remote.settings = load_remote_settings(mut db)
+        app.remote.refused_url = ""
+        sync_live_preview_mode(mut app)
     } else if labs_set_setting_runtime(mut app, key, canon) {
         ()
     } else if key == "history_retention" {

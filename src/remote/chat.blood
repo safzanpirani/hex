@@ -1,0 +1,194 @@
+/// Requests to and answers from an OpenAI-compatible chat server, and S1-mini's fixed prompt.
+namespace hex
+
+/// S1-mini was trained on exactly this text.
+priv const S1_SYSTEM_PROMPT: str = "You are a text normalizer for speech-to-text transcripts. The input begins with a control line specifying the styling, structure, and context settings; clean the transcript to match those settings and output only the cleaned text."
+priv const OPENAI_CLEANUP_PROMPT: str = "Clean up the speech-to-text transcript into clear, natural text while preserving the speaker's intended meaning. Output only the cleaned text."
+
+/// How much of the answer is asked for.
+@derive(Copy, Eq)
+priv enum ChatAsk {
+    Whole
+    /// Only the next few tokens.
+    Tokens { n: u64 }
+    /// Token by token, each with how likely the model held it.
+    Stream { most: u64 }
+}
+
+/// `begun` is the start of an answer the server goes on from (llama.cpp continues a trailing
+/// assistant message instead of answering it).
+priv fn remote_chat_body(s: RemoteSettings, transcript: str, begun: str, ask: ChatAsk) -> str {
+    let s1 = s.is_s1()
+    let prompt = s.get("remote_cleanup_prompt")
+    let system = if s1 { S1_SYSTEM_PROMPT.clone() } else if prompt.len() > 0 { prompt } else { OPENAI_CLEANUP_PROMPT.clone() }
+    let user = if s1 {
+        "[Styling: ${s.get("remote_cleanup_styling")}] [Structure: ${s.get("remote_cleanup_structure")}] [Context: ${s.get("remote_cleanup_context")}]\n${transcript}"
+    } else {
+        transcript.clone()
+    }
+    let out = "{\"model\":${std.json.encode<str>(s.cleanup_model())},\"temperature\":0"
+    if s1 { out.push(",\"chat_template_kwargs\":{\"enable_thinking\":false}") }
+    match ask {
+        .Whole => {}
+        .Tokens { n } => out.push(",\"max_tokens\":${n}")
+        .Stream { most } => out.push(",\"max_tokens\":${most},\"stream\":true,\"logprobs\":true")
+    }
+    out.push(",\"messages\":[{\"role\":\"system\",\"content\":${std.json.encode<str>(system)}},{\"role\":\"user\",\"content\":${std.json.encode<str>(user)}}")
+    if begun.len() > 0 { out.push(",{\"role\":\"assistant\",\"content\":${std.json.encode<str>(begun)}}") }
+    out.push("]}")
+    out
+}
+
+/// What the server wrote next.
+@derive(Eq)
+priv struct ChatNext {
+    text: str
+    /// The answer ends there.
+    ended: bool
+}
+
+priv enum ChatReply {
+    Next { next: ChatNext }
+    /// The server is there but does not take this request.
+    Refused { reason: str }
+    Failed { reason: str }
+}
+
+priv fn json_is_null(c: std.json.Cursor) -> bool fails { std.json.Bad } { c.kind()? is .Null }
+
+priv fn chat_parse(body: str, cut_ok: bool) -> Result<ChatNext, str> fails { std.json.Bad } {
+    let raw: [u8] = body
+    let doc = std.json.Cursor.new(raw)
+    let choices = doc.get_field("choices")? ?? return .Err("no choices")
+    let all = choices
+    let first = all.next_elem()? ?? return .Err("no choices")
+    let reason = first.opt_str("finish_reason")? ?? ""
+    let ended = reason == "stop"
+    if !ended && !(cut_ok && reason == "length") {
+        return .Err(if reason == "length" { "answer was cut short" } else { "answer did not finish" })
+    }
+    let msg = first.get_field("message")? ?? return .Err("no message")
+    if msg.opt_field("role")? is .Some(r) && !json_is_null(r)? && r.as_str()? != "assistant" { return .Err("unexpected role") }
+    if msg.opt_field("refusal")? is .Some(r) && !json_is_null(r)? && !(r.kind()? is .Str && r.as_str()?.len() == 0) { return .Err("refused to answer") }
+    if msg.opt_field("function_call")? is .Some(f) && !json_is_null(f)? { return .Err("tool call instead of text") }
+    if msg.opt_field("tool_calls")? is .Some(t) && !json_is_null(t)? {
+        let calls = t
+        if calls.next_elem()? is .Some { return .Err("tool call instead of text") }
+    }
+    let content = msg.opt_field("content")? ?? return .Err("no text")
+    if !(content.kind()? is .Str) { return .Err("no text") }
+    .Ok(ChatNext { text: content.as_str()?, ended })
+}
+
+/// Reads an answer that should go on from `begun`; `next.text` is only what is new.
+priv fn remote_chat_reply(status: u64, body: str, begun: str, cut_ok: bool) -> ChatReply {
+    if status >= 400 && status < 500 { return .Refused { reason: "HTTP ${status}" } }
+    if status < 200 || status >= 300 { return .Failed { reason: "HTTP ${status}" } }
+    let parsed = (try chat_parse(body, cut_ok)).ok() ?? return .Failed { reason: "answer is not valid JSON" }
+    match parsed {
+        .Err(reason) => .Failed { reason }
+        .Ok(next) => {
+            if !next.text.starts_with(begun) { return .Refused { reason: "server did not continue its answer" } }
+            .Next { next: ChatNext { text: next.text[begun.len()..next.text.len()].clone(), ended: next.ended } }
+        }
+    }
+}
+
+/// A place in an answer where the model chose a word it was not sure of.
+@derive(Copy, Eq)
+pub struct Unsure {
+    at: u64
+    sure: f32
+}
+
+/// A word the model held less likely than this can turn with later text.
+priv const REMOTE_SURE: f32 = 0.8
+
+/// Reads a whole streamed answer going on from `begun`: the text with `begun`, and the unsure places.
+priv fn remote_chat_stream(body: str, begun: str) -> Result<(str, Vec<Unsure>), str> {
+    let out = begun.clone()
+    let unsure: Vec<Unsure> = []
+    for line in body.lines() {
+        if !line.starts_with("data:") { continue }
+        let data = line[5..line.len()].trim()
+        if data == "[DONE]" { break }
+        let step = (try chat_stream_step(data, mut out, mut unsure)).ok() ?? return .Err("answer is not valid JSON")
+        match step {
+            .Ok(ended) => if ended { return .Ok((out, unsure)) }
+            .Err(reason) => return .Err(reason)
+        }
+    }
+    .Err("answer ended early")
+}
+
+priv fn chat_stream_step(data: str, mut out: str, mut unsure: Vec<Unsure>) -> Result<bool, str> fails { std.json.Bad } {
+    let raw: [u8] = data
+    let choices = std.json.Cursor.new(raw).get_field("choices")? ?? return .Ok(false)
+    let choice = choices.next_elem()? ?? return .Ok(false)
+    if choice.opt_field("delta")? is .Some(delta) && delta.opt_str("content")? is .Some(text) && text.len() > 0 {
+        let least: Option<f32> = .None
+        if choice.opt_field("logprobs")? is .Some(lp) && lp.kind()? is .Object && lp.opt_field("content")? is .Some(list) && list.kind()? is .Array {
+            let toks = list
+            while toks.next_elem()? is .Some(tok) {
+                if tok.opt_f64("logprob")? is .Some(l) {
+                    let p = std.f32.exp(l.to_f32())
+                    least = .Some(match least { .Some(x) if x < p => x, _ => p })
+                }
+            }
+        }
+        // Without this a start could not be checked again.
+        let sure = least ?? return .Err("server does not say how sure it is")
+        if sure < REMOTE_SURE { unsure.push(Unsure { at: out.len(), sure }) }
+        out.push(text)
+    }
+    match choice.opt_str("finish_reason")? {
+        .None => .Ok(false)
+        .Some(r) => if r == "stop" { .Ok(true) } else { .Err("answer was cut short") }
+    }
+}
+
+/// Lower-cased words of letters and digits.
+priv fn remote_plain_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..(text.len() + 1) {
+        if i < text.len() && (std.text.is_ascii_alnum(text.byte(i)) || text.byte(i) >= 0x80) { continue }
+        if i > start { out.push(std.text.lower(text[start..i])) }
+        start = i + 1
+    }
+    out
+}
+
+/// True when `text` holds nothing but hesitations, so an empty answer is right. Digits, symbols and
+/// capitals such as "ER" are content.
+priv fn remote_filler_only(text: str) -> bool {
+    let start: u64 = 0
+    for i in 0..(text.len() + 1) {
+        let b: u8 = if i < text.len() { text.byte(i) } else { ' ' }
+        if std.text.is_ascii_alnum(b) { continue }
+        if !(b <= ' ' || b == '.' || b == ',' || b == '!' || b == '?') { return false }
+        if i > start {
+            let w = text[start..i]
+            for k in 1..w.len() {
+                if std.text.is_ascii_upper(w.byte(k)) { return false }
+            }
+            let low = std.text.lower(w)
+            if !lt_is_filler_word(low) && low != "uhmm" && low != "hm" && low != "mmm" { return false }
+        }
+        start = i + 1
+    }
+    true
+}
+
+/// Words that take back something said sentences ago. The model then rewrites text it had already
+/// settled, so such a dictation is only cleaned whole.
+priv fn remote_takes_back(text: str) -> bool {
+    let before = ""
+    for w in remote_plain_words(text) {
+        if w == "scratch" || w == "ignore" || w == "forget" || w == "disregard" || w == "cancel" || w == "nevermind" { return true }
+        if (w == "over" && before == "start") || (w == "mind" && before == "never")
+            || (w == "that" && (before == "strike" || before == "delete")) { return true }
+        before = w.clone()
+    }
+    false
+}

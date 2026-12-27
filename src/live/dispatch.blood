@@ -286,6 +286,7 @@ priv fn live_finish_with_cleanup(mut app: LiveRuntime, raw: str, job_id: u64, is
 {
     let cancelled = events_has_cancel(events.view_of())
     let page_url = latch_dictation_target_url(mut app)
+    if !cancelled && remote_take_cleanup(mut app, raw, job_id, is_stream, page_url, now_ns) { return }
     let mi = live_dictation_mode_info(app.paste_picker, app.machine.target_app, page_url, app.settings.app_modes_enabled)
     let mode_allows = !mi.matched || mi.cleanup_enabled
     let gate = CleanupGateInput {
@@ -601,6 +602,7 @@ priv fn step_live_commands(mut app: LiveRuntime, event: Event, now_ns: u64, mut 
                 app.settings.stop_detector.reset()
                 app.settings.stop_phrase_armed_gen = .None
                 app.settings.stop_phrase_armed_text = ""
+                app.remote.start_take()
                 audio_begin_capture(mut app.audio, pre_roll_ms)
                 // Speech may already be in the ring. Align subsequent frames to
                 // the actual head length, even when the mic has only just opened.
@@ -632,6 +634,7 @@ priv fn step_live_commands(mut app: LiveRuntime, event: Event, now_ns: u64, mut 
                 media_guard_on_stop(mut app.media, app.settings.silent_gate, now_ns)
             }
             Command.BeginStream { gen } => {
+                if remote_begin_stream(mut app, gen) { continue }
                 if stream_asr != 0 {
                     let vocabulary = asr_vocabulary(app.machine.replacements.view_of(), app.settings.screen_vocab_enabled)
                     let _ = host_asr_set_vocabulary(stream_asr, vocabulary)
@@ -641,21 +644,31 @@ priv fn step_live_commands(mut app: LiveRuntime, event: Event, now_ns: u64, mut 
                 }
             }
             Command.FeedStream { gen } => {
+                if app.remote.gen == gen {
+                    app.remote.feed = true
+                    continue
+                }
                 if stream_asr != 0 && !feed_unsent_audio(stream_asr, gen, mut app.audio) {
                     followups.push(Event.StreamFinished { gen, text: "", ok: false, t_ns: now_ns })
                 }
             }
             Command.FinishStream { gen } => {
                 app.hud.finish_ns = host_now_ns()
+                if app.remote.gen == gen {
+                    app.remote.finish = true
+                    continue
+                }
                 let fed = stream_asr != 0 && feed_unsent_audio(stream_asr, gen, mut app.audio)
                 if !fed || !host_asr_submit_stream_finalize(stream_asr, gen) {
                     followups.push(Event.StreamFinished { gen, text: "", ok: false, t_ns: now_ns })
                 }
             }
             Command.AbortStream { gen } => {
+                app.remote.drop_take(gen)
                 if stream_asr != 0 { host_asr_cancel_stream(stream_asr, gen) }
             }
             Command.CancelAsr { gen } => {
+                app.remote.drop_take(gen)
                 app.settings.return_deadline_ns = 0
                 app.media_gate.disarm()
                 host_asr_cancel_all(asr, gen)
@@ -667,6 +680,7 @@ priv fn step_live_commands(mut app: LiveRuntime, event: Event, now_ns: u64, mut 
             }
             Command.RunOffline { gen } => {
                 app.hud.finish_ns = host_now_ns()
+                if remote_take_offline(mut app, gen) { continue }
                 sync_asr_vocabulary(asr, app.machine.replacements.view_of(), app.settings.screen_vocab_enabled)
                 live_run_offline(mut app, gen, now_ns, mut followups)
             }
@@ -686,7 +700,7 @@ priv fn step_live_commands(mut app: LiveRuntime, event: Event, now_ns: u64, mut 
                     let (mb, _, mb_sub) = live_dictation_mode_flags(app.paste_picker, app_bundle, "", app.settings.app_modes_enabled)
                     let (mm_s, _, m_sub) = live_dictation_mode_flags(app.paste_picker, app_bundle, page_url_s, app.settings.app_modes_enabled)
                     let b_auto = auto_submit_matches(app.settings.auto_submit_mask, app.settings.auto_submit_extra.view_of(), app_bundle)
-                    let sub_kind = if remember_last { classify_auto_submit(AutoSubmitInputs { bundle_auto: b_auto, bundle_mode_sub: mb && mb_sub, resolved_mode_sub: mm_s && m_sub, has_url: page_url_s.len() > 0 }) } else { AutoSubmitKind.Off }
+                    let sub_kind = if remember_last && !app.remote.wrote { classify_auto_submit(AutoSubmitInputs { bundle_auto: b_auto, bundle_mode_sub: mb && mb_sub, resolved_mode_sub: mm_s && m_sub, has_url: page_url_s.len() > 0 }) } else { AutoSubmitKind.Off }
                     if remember_last && (sub_kind is .Off) && !(rel_ns > 0 && app.settings.labs.copy_only) {
                         app.hud.last_pasted_text = out_text.clone()
                         app.hud.last_pasted_app = app_bundle.clone()

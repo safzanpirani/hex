@@ -128,6 +128,7 @@ priv struct LiveRuntime {
     downloads: ModelDownloadRuntime = ModelDownloadRuntime {}
     updater: UpdaterRuntime = UpdaterRuntime {}
     scripting: ScriptingRuntime = ScriptingRuntime {}
+    remote: LiveRemote = LiveRemote {}
     status: u64
     menu: LiveStatusState
     running: bool = true
@@ -146,7 +147,7 @@ priv fn router_deliver_pending(rt: RouterRuntime) -> bool {
 
 /// Runs the live menu-bar dictation application until `Quit`.
 priv fn run_live_app(launch: LiveLaunchOptions) -> u8
-    needs { ui.WindowHost, ui.WaylandHost, CompanionResizeSym, hex_host.AsrHost, hex_host.AudioHost, hex_host.HotkeyHost, hex_host.PasteHost, hex_host.StatusHost, hex_host.CleanupHost, hex_net.Ctl, hex_net.LocalApi, hex_net.LoopbackHttp, hex_net.ServiceDiscovery, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
+    needs { ui.WindowHost, ui.WaylandHost, CompanionResizeSym, hex_host.AsrHost, hex_host.AudioHost, hex_host.HotkeyHost, hex_host.PasteHost, hex_host.StatusHost, hex_host.CleanupHost, hex_net.Ctl, hex_net.LocalApi, hex_net.LoopbackHttp, hex_net.ServiceDiscovery, hex_net.RemoteSpeech, hex_net.RemoteHttp, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random }
 {
     let db_path = launch.db_path
     let sock_path = launch.sock_path
@@ -273,6 +274,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
     init_blood_meeting_capsule(mut app.meetings, env_or("BLOOD_HEX_BLOOD_CAPSULE", ""))
     app.capture.last_now_ms = host_epoch_ms().to_u64()
     init_blood_shot_editor(mut app.capture, env_or("BLOOD_HEX_BLOOD_SHOT_EDITOR", ""))
+    app.remote.settings = load_remote_settings(mut db)
     load_appearance(mut app.history, status, mut db)
     labs_sync_runtime(mut app)
     init_updater(mut app, mut db, db_path, host_now_ns())
@@ -305,7 +307,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
     defer { host_audio_close(app.audio.handle) }
 
     // Queue the draft load alongside the final model, before the first hotkey.
-    if asr != 0 && app.settings.live_preview && app.settings.hud_visible {
+    if (asr != 0 && app.settings.live_preview && app.settings.hud_visible) || app.remote.settings.speech_mode() == RemoteSpeechMode.Stream {
         sync_live_preview_mode(mut app)
     } else if asr == 0 {
         app.settings.live_words_available = false
@@ -549,6 +551,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
 
         drain_asr_events(mut app, now_ns, mut events, mut db)
         poll_pending_cleanup(mut app, now_ns, mut events)
+        poll_live_remote(mut app, now_ns, mut events)
         step_live_meeting_for_app(mut app, asr, now_ns, mut db)
         tick_blood_meeting_capsule(mut app.meetings, !companion_is_light(app.history), now_ns)
         let cap_now_ms = host_epoch_ms().to_u64()
@@ -568,6 +571,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
             }
             events.push(Event.Tick { t_ns: now_ns })
             live_step_events(mut app, move events, mic_auth, now_ns, mut db)
+            flush_live_remote(mut app, now_ns)
         }
         live_step_post_paste(mut app, mut loop_st.corr_watch, now_ns, mut db)
         live_step_hud_paint(mut app, mut loop_st, hud_action, hud_vsync, hud_tick_ns, live_peak, now_ns)

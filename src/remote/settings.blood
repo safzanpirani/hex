@@ -1,0 +1,192 @@
+/// Settings for the user's own speech and cleanup servers. Everything is off until an address is set.
+namespace hex
+
+@derive(Copy, Eq)
+pub enum RemoteKeyKind {
+    Switch
+    Text
+    /// `ws://` (streams while recording) or `http://` (one upload after the release).
+    SpeechUrl
+    HttpUrl
+    Seconds
+}
+
+pub struct RemoteKeySpec {
+    key: str
+    kind: RemoteKeyKind
+    default_val: str
+    /// Allowed values, separated by `|`; empty for any.
+    choices: str = ""
+}
+
+priv fn remote_key_specs() -> Vec<RemoteKeySpec> {
+    [
+        RemoteKeySpec { key: "remote_speech", kind: .Switch, default_val: "0" },
+        RemoteKeySpec { key: "remote_speech_url", kind: .SpeechUrl, default_val: "" },
+        RemoteKeySpec { key: "remote_speech_model", kind: .Text, default_val: "" },
+        RemoteKeySpec { key: "remote_speech_key_file", kind: .Text, default_val: "" },
+        RemoteKeySpec { key: "remote_speech_vocabulary", kind: .Switch, default_val: "1" },
+        RemoteKeySpec { key: "remote_cleanup", kind: .Switch, default_val: "0" },
+        RemoteKeySpec { key: "remote_cleanup_url", kind: .HttpUrl, default_val: "" },
+        RemoteKeySpec { key: "remote_cleanup_provider", kind: .Text, default_val: "s1_mini", choices: "s1_mini|openai" },
+        RemoteKeySpec { key: "remote_cleanup_model", kind: .Text, default_val: "" },
+        RemoteKeySpec { key: "remote_cleanup_prompt", kind: .Text, default_val: "" },
+        RemoteKeySpec { key: "remote_cleanup_key_file", kind: .Text, default_val: "" },
+        RemoteKeySpec { key: "remote_cleanup_styling", kind: .Text, default_val: "semi-formal", choices: "casual|semi-casual|semi-formal|formal" },
+        RemoteKeySpec { key: "remote_cleanup_structure", kind: .Text, default_val: "prose", choices: "prose|lists" },
+        RemoteKeySpec { key: "remote_cleanup_context", kind: .Text, default_val: "general", choices: "general|email" },
+        RemoteKeySpec { key: "remote_cleanup_while_speaking", kind: .Switch, default_val: "1" },
+        RemoteKeySpec { key: "remote_cleanup_seconds", kind: .Seconds, default_val: "30" },
+    ]
+}
+
+priv fn remote_key_spec(key: str) -> Option<RemoteKeySpec> {
+    if !key.starts_with("remote_") { return .None }
+    for spec in remote_key_specs() {
+        if spec.key == key { return .Some(spec.clone()) }
+    }
+    .None
+}
+
+/// Checks one value; `.None` when `key` is not a remote setting.
+priv fn remote_validate_kv(key: str, val: str) -> Option<Result<str, str>> {
+    let spec = remote_key_spec(key)?
+    let v = val.trim()
+    .Some(match spec.kind {
+        .Switch => match parse_bool_flag(v) {
+            .Some(b) => .Ok(if b { "1" } else { "0" })
+            .None => .Err("expected true|false|1|0")
+        }
+        .Text => {
+            if spec.choices.len() == 0 { return .Some(.Ok(v.clone())) }
+            let low = std.text.lower(v).replace("_", if key == "remote_cleanup_provider" { "_" } else { "-" })
+            if spec.choices.split("|").contains(low) { .Ok(low) } else { .Err("expected ${spec.choices}") }
+        }
+        .SpeechUrl => {
+            if v.len() == 0 || v == "none" { return .Some(.Ok("")) }
+            let bad = host_remote_url_error(v, if v.starts_with("http://") { "http" } else { "ws" })
+            if bad.len() == 0 { .Ok(v.clone()) } else { .Err(bad) }
+        }
+        .HttpUrl => {
+            if v.len() == 0 || v == "none" { return .Some(.Ok("")) }
+            let bad = host_remote_url_error(v, "http")
+            if bad.len() == 0 { .Ok(v.clone()) } else { .Err(bad) }
+        }
+        .Seconds => match parse_u64_opt(v) {
+            .Some(n) if n >= 1 && n <= 60 => .Ok("${n}")
+            _ => .Err("expected integer 1..60")
+        }
+    })
+}
+
+@derive(Copy, Eq)
+pub enum RemoteSpeechMode {
+    Off
+    Stream
+    Upload
+}
+
+/// Only values that differ from their default are kept.
+pub struct RemoteSettings {
+    values: Map<str, str> = Map.new()
+}
+
+pub fn RemoteSettings.get(s: RemoteSettings, key: str) -> str {
+    if s.values.lookup(key) is .Some(v) { return v }
+    let spec = remote_key_spec(key) ?? return ""
+    spec.default_val
+}
+
+pub fn RemoteSettings.on(s: RemoteSettings, key: str) -> bool { s.get(key) == "1" }
+
+pub fn RemoteSettings.speech_mode(s: RemoteSettings) -> RemoteSpeechMode {
+    let url = s.get("remote_speech_url")
+    if !s.on("remote_speech") || url.len() == 0 { return .Off }
+    if !url.starts_with("http://") { return .Stream }
+    if s.get("remote_speech_model").len() > 0 { .Upload } else { .Off }
+}
+
+pub fn RemoteSettings.cleans(s: RemoteSettings) -> bool {
+    s.on("remote_cleanup") && s.get("remote_cleanup_url").len() > 0 && s.cleanup_model().len() > 0
+}
+
+pub fn RemoteSettings.is_s1(s: RemoteSettings) -> bool { s.get("remote_cleanup_provider") == "s1_mini" }
+
+pub fn RemoteSettings.cleanup_model(s: RemoteSettings) -> str {
+    let m = s.get("remote_cleanup_model")
+    if m.len() == 0 && s.is_s1() { "s1-mini" } else { m }
+}
+
+pub fn RemoteSettings.cleans_ahead(s: RemoteSettings) -> bool {
+    s.cleans() && s.is_s1() && s.speech_mode() == RemoteSpeechMode.Stream && s.on("remote_cleanup_while_speaking")
+}
+
+priv fn remote_join_url(base: str, leaf: str) -> str {
+    let b = base.trim()
+    let end = b.len()
+    while end > 0 && b.byte(end - 1) == '/' { end -= 1 }
+    "${b[0..end]}/${leaf}"
+}
+
+priv fn load_remote_settings(mut db: bsqlite.Database) -> RemoteSettings needs { std.sys.Fs } {
+    let out = RemoteSettings {}
+    for spec in remote_key_specs() {
+        if load_text_setting(mut db, spec.key) is .Some(raw) && remote_validate_kv(spec.key, raw) is .Some(.Ok(v)) {
+            out.values.insert(spec.key.clone(), v)
+        }
+    }
+    out
+}
+
+/// Reads the Rust fork's `remote_transcription` and Global cleanup settings. Its inline API keys are
+/// never copied; a key file's path is.
+priv fn remote_import_hex3(src: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match (try remote_walk_hex3(src, mut out)) {
+        .Ok(_) => out
+        .Err(_) => []
+    }
+}
+
+priv fn remote_walk_hex3(src: str, mut out: Vec<(str, str)>) fails { std.json.Bad } {
+    let raw: [u8] = src
+    let doc = std.json.Cursor.new(raw)
+    if doc.get_field("remote_transcription")? is .Some(rt) && rt.kind()? is .Object {
+        let upload = rt.opt_str("mode")? == .Some("openai")
+        let url = rt.opt_str(if upload { "base_url" } else { "stream_url" })? ?? ""
+        remote_import_one(mut out, "remote_speech_url", url)
+        // On only together with an address that works here.
+        if out.len() > 0 { remote_import_one(mut out, "remote_speech", if rt.opt_bool("enabled")? ?? false { "1" } else { "0" }) }
+        remote_import_one(mut out, "remote_speech_model", rt.opt_str("model")? ?? "")
+        remote_import_one(mut out, "remote_speech_key_file", rt.opt_str("api_key_file")? ?? "")
+        remote_import_one(mut out, "remote_speech_vocabulary", if rt.opt_bool("send_vocabulary")? ?? true { "1" } else { "0" })
+    }
+    let dp = doc.get_field("dictation_processing")? ?? return
+    if !(dp.kind()? is .Object) { return }
+    let mode = dp.get_field("default_mode")? ?? return
+    if !(mode.kind()? is .Object) { return }
+    let pp = mode.get_field("post_processing")? ?? return
+    if !(pp.kind()? is .Object) { return }
+    let provider = pp.opt_str("provider")? ?? ""
+    let rc = pp.get_field("remote")? ?? return
+    if (provider != "s1_mini" && provider != "openai") || !(rc.kind()? is .Object) { return }
+    let before = out.len()
+    remote_import_one(mut out, "remote_cleanup_url", rc.opt_str("base_url")? ?? "")
+    if out.len() == before { return }
+    remote_import_one(mut out, "remote_cleanup", if pp.opt_bool("enabled")? ?? false { "1" } else { "0" })
+    remote_import_one(mut out, "remote_cleanup_provider", provider)
+    if provider == "openai" { remote_import_one(mut out, "remote_cleanup_prompt", pp.opt_str("prompt")? ?? "") }
+    if pp.opt_u64("deadline_seconds")? is .Some(n) { remote_import_one(mut out, "remote_cleanup_seconds", "${n}") }
+    remote_import_one(mut out, "remote_cleanup_model", rc.opt_str("model")? ?? "")
+    remote_import_one(mut out, "remote_cleanup_key_file", rc.opt_str("api_key_file")? ?? "")
+    remote_import_one(mut out, "remote_cleanup_styling", rc.opt_str("s1_styling")? ?? "")
+    remote_import_one(mut out, "remote_cleanup_structure", rc.opt_str("s1_structure")? ?? "")
+    remote_import_one(mut out, "remote_cleanup_context", rc.opt_str("s1_context")? ?? "")
+    remote_import_one(mut out, "remote_cleanup_while_speaking", if rc.opt_bool("clean_while_speaking")? ?? true { "1" } else { "0" })
+}
+
+/// Keeps a value only when it is set and valid here.
+priv fn remote_import_one(mut out: Vec<(str, str)>, key: str, val: str) {
+    if val.trim().len() == 0 { return }
+    if remote_validate_kv(key, val) is .Some(.Ok(v)) { out.push((key.clone(), v)) }
+}

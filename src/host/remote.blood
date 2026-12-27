@@ -1,0 +1,62 @@
+/// Thin wrappers over `hex_net`'s clients for the user's own speech and cleanup servers.
+namespace hex
+
+/// Why `raw` cannot be used as a `scheme` address, or empty.
+priv fn host_remote_url_error(raw: str, scheme: str) -> str {
+    match hex_net.remote_url_parse(raw, scheme) {
+        .Ok(_) => ""
+        .Err(reason) => reason
+    }
+}
+
+priv fn host_remote_speech_begin(gen: u64, url: str, token: str, vocabulary: Vec<str>) -> bool needs { hex_net.RemoteSpeech } {
+    match hex_net.remote_url_parse(url, "ws") {
+        .Ok(u) => hex_net.RemoteSpeech.begin(gen, u, token, vocabulary)
+        .Err(_) => false
+    }
+}
+
+priv fn host_remote_speech_feed(gen: u64, pcm: [f32]) -> bool needs { hex_net.RemoteSpeech } { hex_net.RemoteSpeech.feed(gen, pcm) }
+
+priv fn host_remote_speech_finish(gen: u64) -> bool needs { hex_net.RemoteSpeech } { hex_net.RemoteSpeech.finish(gen) }
+
+priv fn host_remote_speech_cancel(gen: u64) needs { hex_net.RemoteSpeech } { hex_net.RemoteSpeech.cancel(gen) }
+
+priv enum RemoteSpeechNews {
+    Ready { gen: u64, queued: bool }
+    Partial { gen: u64, text: str, stable: str }
+    Final { gen: u64, text: str, elapsed_us: u64 }
+    Failed { gen: u64, reason: str }
+}
+
+priv fn host_remote_speech_poll() -> Option<RemoteSpeechNews> needs { hex_net.RemoteSpeech } {
+    match hex_net.RemoteSpeech.poll()? {
+        .Ready { gen, queued } => .Some(.Ready { gen, queued })
+        .Partial { gen, text, stable } => .Some(.Partial { gen, text, stable })
+        .Final { gen, text, elapsed_us } => .Some(.Final { gen, text, elapsed_us })
+        .Failed { gen, reason } => .Some(.Failed { gen, reason })
+    }
+}
+
+/// Posts to the user's server, replacing an earlier request; `0` when it could not start.
+priv fn host_remote_post(url: str, token: str, content_type: str, body: [u8], timeout_ms: u64) -> u64 needs { hex_net.RemoteHttp } {
+    match hex_net.remote_url_parse(url, "http") {
+        .Ok(u) => hex_net.RemoteHttp.submit(u, token, content_type, body, timeout_ms)
+        .Err(_) => 0
+    }
+}
+
+priv fn host_remote_post_json(url: str, token: str, body: str, timeout_ms: u64) -> u64 needs { hex_net.RemoteHttp } {
+    let raw: [u8] = body
+    host_remote_post(url, token, "application/json", raw, timeout_ms)
+}
+
+priv fn host_remote_post_poll(id: u64) -> AsyncHttpPoll needs { hex_net.RemoteHttp } {
+    match hex_net.RemoteHttp.poll(id) {
+        .Pending => .Pending
+        .Done { status, body } => .Done { status, body: std.text.from_utf8_lossy(body.view_of()) }
+        .Failed { .. } => .Failed
+    }
+}
+
+priv fn host_remote_post_cancel(id: u64) needs { hex_net.RemoteHttp } { hex_net.RemoteHttp.cancel(id) }

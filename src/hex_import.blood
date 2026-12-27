@@ -18,6 +18,8 @@ priv struct HexImportPreview {
     save_audio: Option<bool> = Option<bool>.None
     screen_vocabulary: Option<bool> = Option<bool>.None
     routing: HexImportedRouting = HexImportedRouting {}
+    /// Validated `remote_*` settings of the Rust fork.
+    remote: Vec<(str, str)> = []
 }
 
 /// Allowlisted subset of Rust Hex's `capture.routing` (never copies `jevApiKey` or secrets).
@@ -325,6 +327,7 @@ priv fn parse_hex_settings_json(src: str) -> HexImportPreview {
         }
     }
 
+    p.remote = remote_import_hex3(src)
     for r in st.vocab_reps {
         push_unique_replacement(mut p.replacements, r.find, r.replace)
     }
@@ -673,6 +676,10 @@ priv fn himp_apply_tx(preview: HexImportPreview, mut db: bsqlite.Database) -> He
         history_set_setting(mut db, "screen_vocab_enabled", bool_setting_val(v))?
         res.settings_applied += 1
     }
+    for kv in preview.remote {
+        history_set_setting(mut db, kv.0, kv.1)?
+        res.settings_applied += 1
+    }
     let _ = db.exec("COMMIT")?
     res
 }
@@ -755,6 +762,10 @@ priv fn sync_live_hex_import_preview(
         refresh_history_state(mut app.history, mut db, app.settings.typing_wpm)
     } else if preview.typing_wpm is .Some && app.history_open {
         refresh_history_state(mut app.history, mut db, app.settings.typing_wpm)
+    }
+    if preview.remote.len() > 0 {
+        app.remote.settings = load_remote_settings(mut db)
+        sync_live_preview_mode(mut app)
     }
     let swap_warn = false
     if preview.compute_device is .Some(cd) {

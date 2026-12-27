@@ -1,0 +1,283 @@
+/// Cleans a dictation's settled sentences while it is still recorded, so only the rest of S1-mini's
+/// answer waits for the release. Pure: the runtime does the requests.
+///
+/// Every pass sends the corrected text so far and has the server go on from the answer it already
+/// gave. Words that two passes in a row write the same become the start of the final answer, short
+/// of the last few. A pause has everything cleaned, so a release after one finds the whole answer.
+///
+/// The finished dictation takes a start only when its own corrected text begins with exactly the
+/// text the start was made from. Words the model was not sure of are asked for again first
+/// (`Recheck`), now with the whole transcript.
+namespace hex
+
+/// A sentence end settles the text before it once this many words are new.
+priv const AHEAD_SENTENCE_WORDS: u64 = 5
+/// So does a comma once this many are, and in a run-on any word.
+priv const AHEAD_CLAUSE_WORDS: u64 = 8
+priv const AHEAD_RUN_ON_WORDS: u64 = 12
+/// The recogniser's last words may still join a longer replacement.
+priv const AHEAD_WORDS_AFTER: u64 = 2
+/// The last words two passes agree on may still change with what comes next.
+priv const AHEAD_HELD_WORDS: u64 = 8
+/// Each recheck costs about as long as eight new words.
+priv const RECHECK_MOST: u64 = 4
+/// Tokens written where a word turned, to find the kept words again.
+priv const RECHECK_TOKENS: u64 = 14
+/// So many equal words in a row put the answer back on the kept words.
+priv const RECHECK_SAME: u64 = 3
+priv const RECHECK_SKIPPED: u64 = 12
+/// Committed words come every few hundred milliseconds; this long without any is a pause.
+priv const AHEAD_PAUSE_NS: u64 = 500 * NS_PER_MS
+
+/// Each word's start and end.
+priv fn ahead_words(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    for i in 0..(text.len() + 1) {
+        if i < text.len() && text.byte(i) > ' ' { continue }
+        if i > start { out.push((start, i)) }
+        start = i + 1
+    }
+    out
+}
+
+/// Whether `text` starts with `input` and ends there or goes on with a new word.
+priv fn ahead_continues(text: str, input: str) -> bool {
+    text.starts_with(input) && (text.len() == input.len() || text.byte(input.len()) <= ' ')
+}
+
+/// The last place after `done` up to which `text` has settled.
+priv fn ahead_settled(text: str, done: u64) -> Option<u64> {
+    let words = ahead_words(text[done..text.len()])
+    if words.len() <= AHEAD_WORDS_AFTER { return .None }
+    let i = words.len() - AHEAD_WORDS_AFTER
+    while i > 0 {
+        let end = done + words[i - 1].1
+        let last = text.byte(end - 1)
+        let need = if last == '.' || last == '?' || last == '!' { AHEAD_SENTENCE_WORDS }
+            else if last == ',' || last == ';' || last == ':' { AHEAD_CLAUSE_WORDS }
+            else { AHEAD_RUN_ON_WORDS }
+        if i >= need { return .Some(end) }
+        i -= 1
+    }
+    .None
+}
+
+/// Where in `answer` the words end that `earlier` wrote too, short of the last few.
+priv fn ahead_agreed(earlier: str, answer: str) -> u64 {
+    let a = ahead_words(earlier)
+    let b = ahead_words(answer)
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && earlier[a[same].0..a[same].1] == answer[b[same].0..b[same].1] { same += 1 }
+    if same <= AHEAD_HELD_WORDS { 0 } else { b[same - AHEAD_HELD_WORDS - 1].1 }
+}
+
+/// The start of an answer.
+pub struct Begun {
+    text: str = ""
+    unsure: Vec<Unsure> = []
+}
+
+/// A start, and the corrected text it answers.
+pub struct AheadStep {
+    input: str
+    begun: Begun
+}
+
+/// A whole answer, the start it went on from, and the text it answers.
+pub struct AheadWhole {
+    input: str
+    begun: Begun
+    answer: str
+}
+
+/// One request while recording.
+pub struct AheadPass {
+    input: str
+    /// The part of `input` the recogniser will not change.
+    firm: str
+    begun: Begun
+    quiet: bool
+}
+
+/// Everything cleaned ahead for one dictation.
+pub struct RemoteAhead {
+    gen: u64 = 0
+    steps: Vec<AheadStep> = []
+    whole: Option<AheadWhole> = Option<AheadWhole>.None
+    /// The last pass's text as far as it is firm, and its answer.
+    last: Option<(str, str)> = Option<(str, str)>.None
+    pass: Option<AheadPass> = Option<AheadPass>.None
+    http: u64 = 0
+    paused: str = ""
+    /// Committed words last looked at, and when they came (`0` once their pause was seen).
+    seen: str = ""
+    since_ns: u64 = 0
+    /// Keeps what it has and asks for nothing more.
+    stopped: bool = false
+    passes: u64 = 0
+}
+
+/// What the committed words say now: new words, a pause after them, or nothing.
+@derive(Copy, Eq)
+pub enum AheadHeard {
+    Nothing
+    Words
+    Quiet
+}
+
+pub fn RemoteAhead.listen(mut a: RemoteAhead, stable: str, now_ns: u64) -> AheadHeard {
+    if stable != a.seen {
+        a.seen = stable.clone()
+        a.since_ns = now_ns
+        return .Words
+    }
+    if a.since_ns != 0 && now_ns >= a.since_ns + AHEAD_PAUSE_NS {
+        a.since_ns = 0
+        return .Quiet
+    }
+    .Nothing
+}
+
+/// Decides whether the corrected text so far is worth a pass and prepares it in `a.pass`.
+pub fn RemoteAhead.plan(mut a: RemoteAhead, text: str, quiet: bool) -> bool {
+    // An answer to text that has changed since proves nothing.
+    while a.steps.len() > 0 && !ahead_continues(text, a.steps[a.steps.len() - 1].input) { a.steps.truncate(a.steps.len() - 1) }
+    let done: u64 = 0
+    if a.last is .Some((input, _)) {
+        if ahead_continues(text, input) { done = input.len() } else { a.last = .None }
+    }
+    let end = if quiet {
+        // One pass for one pause.
+        if a.paused == text { return false }
+        a.paused = text.clone()
+        text.len()
+    } else {
+        ahead_settled(text, done) ?? return false
+    }
+    let input = text[0..end].clone()
+    // The recogniser may still finish the word a pause fell in or close it with a full stop.
+    let firm = if quiet {
+        let ws = ahead_words(input)
+        if ws.len() < 2 { "" } else { input[0..ws[ws.len() - 2].1].clone() }
+    } else {
+        input.clone()
+    }
+    let begun = if a.steps.len() > 0 { a.steps[a.steps.len() - 1].begun.clone() } else { Begun {} }
+    a.pass = .Some(AheadPass { input, firm, begun, quiet })
+    true
+}
+
+/// Takes the answer to `a.pass`.
+pub fn RemoteAhead.learn(mut a: RemoteAhead, answer: str, unsure: Vec<Unsure>) {
+    let p = Option.take(mut a.pass) ?? return
+    a.passes += 1
+    if a.last is .Some((_, earlier)) {
+        let agreed = ahead_agreed(earlier, answer)
+        if agreed > p.begun.text.len() {
+            let all = p.begun.unsure.clone()
+            for u in unsure {
+                if u.at < agreed { all.push(u) }
+            }
+            a.steps.push(AheadStep { input: p.firm.clone(), begun: Begun { text: answer[0..agreed].clone(), unsure: all } })
+        }
+    }
+    if p.quiet { a.whole = .Some(AheadWhole { input: p.input.clone(), begun: p.begun.clone(), answer: answer.clone() }) }
+    a.last = .Some((p.firm.clone(), answer.clone()))
+}
+
+pub fn RemoteAhead.forget(mut a: RemoteAhead) {
+    a.steps.clear()
+    a.whole = .None
+    a.last = .None
+    a.pass = .None
+    a.stopped = true
+}
+
+/// What was cleaned before the dictation finished, for exactly this corrected text.
+pub fn RemoteAhead.take(a: RemoteAhead, corrected: str) -> Option<(Begun, Option<str>)> {
+    if remote_takes_back(corrected) { return .None }
+    if a.whole is .Some(w) && w.input == corrected { return .Some((w.begun.clone(), .Some(w.answer.clone()))) }
+    let i = a.steps.len()
+    while i > 0 {
+        i -= 1
+        if ahead_continues(corrected, a.steps[i].input) { return .Some((a.steps[i].begun.clone(), .None)) }
+    }
+    .None
+}
+
+/// Asks for the unsure words of a kept start again. Where the answer does not come back to the kept
+/// words, the start ends there and the rest is written anew.
+pub struct Recheck {
+    kept: str
+    checks: Vec<Unsure>
+    idx: u64 = 0
+    /// `kept[..from]` has been dealt with and is in `start`.
+    from: u64 = 0
+    start: str = ""
+    /// The word turned; its surroundings are being written again.
+    turned: bool = false
+    done: bool = false
+}
+
+pub fn Recheck.new(begun: Begun) -> Recheck {
+    let all = begun.unsure.clone()
+    all.sort_by({ a, b => if a.sure < b.sure { .Less } else if a.sure > b.sure { .Greater } else { .Equal } })
+    let checks = all.slice(0, if all.len() < RECHECK_MOST { all.len() } else { RECHECK_MOST })
+    checks.sort_by({ a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } })
+    Recheck { kept: begun.text.clone(), checks }
+}
+
+/// How many tokens to ask for after `start`; `.None` when `start` is final.
+pub fn Recheck.ask(mut r: Recheck) -> Option<u64> {
+    if r.done { return .None }
+    if r.turned { return .Some(RECHECK_TOKENS) }
+    while r.idx < r.checks.len() && r.checks[r.idx].at < r.from { r.idx += 1 }
+    let stop = if r.idx < r.checks.len() { r.checks[r.idx].at } else { r.kept.len() }
+    r.start.push(r.kept[r.from..stop])
+    r.from = stop
+    if r.idx < r.checks.len() { return .Some(1) }
+    r.done = true
+    .None
+}
+
+pub fn Recheck.answer(mut r: Recheck, next: ChatNext) {
+    let rest = r.kept[r.from..r.kept.len()].clone()
+    if !r.turned {
+        if !next.ended && next.text.len() > 0 && rest.starts_with(next.text) { r.idx += 1 } else { r.turned = true }
+        return
+    }
+    r.turned = false
+    match recheck_rejoin(next, rest) {
+        .Some((rewritten, resume)) => {
+            r.start.push(next.text[0..rewritten])
+            r.from += resume
+            r.idx += 1
+        }
+        .None => r.done = true
+    }
+}
+
+/// How much of `next` to take and how much of `kept` it replaces.
+priv fn recheck_rejoin(next: ChatNext, kept: str) -> Option<(u64, u64)> {
+    if next.ended { return .None }
+    let new = ahead_words(next.text)
+    let old = ahead_words(kept)
+    // The last word may be cut off.
+    let n = if new.len() > 0 { new.len() - 1 } else { 0 }
+    let m = if old.len() < n + RECHECK_SKIPPED { old.len() } else { n + RECHECK_SKIPPED }
+    for i in 0..n {
+        if i + RECHECK_SAME > n { break }
+        for j in 0..m {
+            if j + RECHECK_SAME > m { break }
+            let same = true
+            for k in 0..RECHECK_SAME {
+                let a = new[i + k]
+                let b = old[j + k]
+                if next.text[a.0..a.1] != kept[b.0..b.1] { same = false }
+            }
+            if same { return .Some((new[i + RECHECK_SAME - 1].1, old[j + RECHECK_SAME - 1].1)) }
+        }
+    }
+    .None
+}
