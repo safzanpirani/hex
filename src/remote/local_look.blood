@@ -1,0 +1,63 @@
+/// The user's own look for text cleaned on this computer, and extra words for speech recognition.
+namespace hex
+
+/// S1-mini's casual writing without a server: small letters, no commas or apostrophes, no last full
+/// stop. Question marks and the full stops between sentences stay.
+priv fn casual_look(text: str) -> str {
+    let low = std.text.lower(text.trim())
+    let out = std.text.with_capacity(low.len())
+    let i: u64 = 0
+    while i < low.len() {
+        let b = low.byte(i)
+        let left = if i > 0 { low.byte(i - 1) } else { ' ' }
+        if b == ',' {
+            let right = if i + 1 < low.len() { low.byte(i + 1) } else { ' ' }
+            // "1,000" is one number; "one,two" still needs its gap.
+            if dst_is_digit(left) && dst_is_digit(right) { out.push_byte(b) } else if !dst_is_ws_byte(right) { out.push_byte(' ') }
+            i += 1
+            continue
+        }
+        let step = if b == '\'' { 1u64 } else if low[i..low.len()].starts_with("’") { "’".len() } else { 0u64 }
+        if step > 0 && dst_is_ascii_alnum_byte(left) && i + step < low.len() && dst_is_ascii_alnum_byte(low.byte(i + step)) {
+            i += step
+            continue
+        }
+        let width = std.text.scalar_len(b)
+        out.push(low[i..i + width])
+        i += width
+    }
+    let n = out.len()
+    // "8 p.m." and "wait..." keep their dots.
+    if n >= 3 && out.byte(n - 1) == '.' && out.byte(n - 2) != '.' && out.byte(n - 3) != '.' { return out[0..n - 1].clone() }
+    out
+}
+
+priv fn dst_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// `vocabulary_hints` as single terms.
+pub fn RemoteSettings.hints(s: RemoteSettings) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.get("vocabulary_hints").split(",") {
+        let t = part.trim()
+        if t.len() > 0 && t.len() <= 64 && !out.contains(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The spelling rules plus the hints, for the recognizer only: a hint never rewrites text.
+priv fn asr_rules(app: LiveRuntime) -> Vec<Replacement> {
+    let out = app.machine.replacements.clone()
+    for t in app.remote.settings.hints() { out.push(Replacement { find: t.clone(), replace: t.clone() }) }
+    out
+}
+
+/// Emits a text finished on this computer, in the look the user chose for the target app.
+priv fn emit_local_finish(mut app: LiveRuntime, is_stream: bool, gen: u64, text: str, now_ns: u64, mut events: Vec<Event>) {
+    if !app.remote.casual_look || gen != app.machine.gen {
+        emit_cleanup_finished(is_stream, gen, text, now_ns, mut events)
+        return
+    }
+    let look = casual_look(remote_cleanup_input(text, app.machine.replacements.view_of()))
+    app.machine.cleaned = true
+    emit_cleanup_finished(is_stream, gen, look, now_ns, mut events)
+}

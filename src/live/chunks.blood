@@ -103,7 +103,7 @@ priv fn live_tick_pauses(mut app: LiveRuntime, asr: u64, now_ns: u64, mut follow
         mut app.chunks,
         asr,
         app.audio.captured_16k.view_of(),
-        app.machine.replacements.view_of(),
+        app.remote.asr_rules.view_of(),
         app.settings.screen_vocab_enabled,
         now_ns,
         mut followups,
@@ -154,7 +154,7 @@ priv fn live_run_offline(mut app: LiveRuntime, gen: u64, now_ns: u64, mut follow
     let fam = model_family_from_name(app.settings.model_label)
     let max_win = model_effective_chunk_samples(fam, app.settings.asr_max_audio_ms)
     if app.pauses.gen == gen && app.chunks.gen == gen && app.chunks.next_idx > 0 {
-        let _ = live_feed_pauses(mut app.pauses, mut app.chunks, asr, cap, app.machine.replacements.view_of(), app.settings.screen_vocab_enabled, now_ns, mut followups)
+        let _ = live_feed_pauses(mut app.pauses, mut app.chunks, asr, cap, app.remote.asr_rules.view_of(), app.settings.screen_vocab_enabled, now_ns, mut followups)
         let start = if app.pauses.planner.pending() > 0 {
             match app.pauses.planner.take_tail() { .Some(t) => t.start, .None => app.pauses.planner.sealed_until() }
         } else {

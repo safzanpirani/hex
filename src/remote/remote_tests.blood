@@ -206,3 +206,26 @@ test "remote import: the Rust fork's servers come over, inline keys do not" {
     assert parse_hex_settings_json(src.replace("ws://100.101.102.103", "wss://example.com").replace("\"s1_mini\"", "\"opencode\"")).remote.len() == 1
     assert parse_hex_settings_json("{\"remote_transcription\":null,\"dictation_processing\":[]}").remote.len() == 0
 }
+
+test "casual look: small letters, no commas or apostrophes, one last full stop less" {
+    assert casual_look("Okay, I'm done. Don't stop, it’s fine.") == "okay im done. dont stop its fine"
+    assert casual_look("Can you do that?") == "can you do that?"
+    assert casual_look("Add 3,000 to 1, 2, 3") == "add 3,000 to 1 2 3"
+    assert casual_look("At 8 p.m.") == "at 8 p.m." && casual_look("Wait...") == "wait..."
+    assert casual_look("Über 'quoted' words,then more\nNext line.") == "über 'quoted' words then more\nnext line"
+    assert casual_look("") == "" && casual_look(".") == "."
+}
+
+test "casual look: the saved spellings come back, a hint rewrites nothing" {
+    let rules = [Replacement { find: "omp", replace: "OMP" }, Replacement { find: "O M P", replace: "OMP" }]
+    let look = casual_look(remote_cleanup_input("Open O M P, and max.", rules))
+    assert process_cleaned_transcript(look, rules, ContinuationState.new(), 0, "") == "open OMP and max"
+    let s = RemoteSettings {}
+    s.values.insert("vocabulary_hints", "worktree, max,, worktree")
+    assert s.hints() == ["worktree", "max"]
+}
+
+test "remote import: Hex 3 terms without a spelling rule become hints" {
+    let src = "{\"vocabulary\":[\"git\",\"Vercel\",{\"term\":\"krea2\",\"sounds_like\":[]},{\"term\":\"OMP\"},5]}"
+    assert parse_hex_settings_json(src).remote == [("vocabulary_hints", "git, krea2")]
+}

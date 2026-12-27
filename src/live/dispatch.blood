@@ -287,6 +287,7 @@ priv fn live_finish_with_cleanup(mut app: LiveRuntime, raw: str, job_id: u64, is
     let cancelled = events_has_cancel(events.view_of())
     let page_url = latch_dictation_target_url(mut app)
     if !cancelled && remote_take_cleanup(mut app, raw, job_id, is_stream, page_url, now_ns) { return }
+    app.remote.casual_look = app.remote.settings.get("cleanup_look") == "casual" && remote_mode_cleans(app, page_url)
     let mi = live_dictation_mode_info(app.paste_picker, app.machine.target_app, page_url, app.settings.app_modes_enabled)
     let mode_allows = !mi.matched || mi.cleanup_enabled
     let gate = CleanupGateInput {
@@ -299,18 +300,18 @@ priv fn live_finish_with_cleanup(mut app: LiveRuntime, raw: str, job_id: u64, is
     }
     if !cleanup_should_run(gate, app.settings.model_lang, app.settings.model_label, raw) {
         app.hud.last_cleanup_ms = 0
-        emit_cleanup_finished(is_stream, job_id, raw, now_ns, mut events)
+        emit_local_finish(mut app, is_stream, job_id, raw, now_ns, mut events)
         return
     }
     let .Some(rt) = app.cleanup else {
         app.hud.last_cleanup_ms = 0
-        emit_cleanup_finished(is_stream, job_id, raw, now_ns, mut events)
+        emit_local_finish(mut app, is_stream, job_id, raw, now_ns, mut events)
         return
     }
     match cleanup_start_async(rt, raw, app.settings.model_label, mi.style, job_id, is_stream) {
         CleanupStart.Done { text } => {
             app.hud.last_cleanup_ms = 0
-            emit_cleanup_finished(is_stream, job_id, text, now_ns, mut events)
+            emit_local_finish(mut app, is_stream, job_id, text, now_ns, mut events)
         }
         CleanupStart.Pending { pc } => {
             let dl = pc.deadline_ns + 250 * NS_PER_MS
@@ -339,14 +340,14 @@ priv fn poll_pending_cleanup(mut app: LiveRuntime, now_ns: u64, mut events: Vec<
         let raw = pc.raw.clone()
         pc.cancel()
         app.hud.last_cleanup_ms = 0
-        emit_cleanup_finished(is_stream, gen, raw, now_ns, mut events)
+        emit_local_finish(mut app, is_stream, gen, raw, now_ns, mut events)
         return
     }
     match pc.poll(rt, now_ns) {
         CleanupPoll.Running => { app.pending_cleanup = .Some(pc) }
         CleanupPoll.Done { text, ms } => {
             app.hud.last_cleanup_ms = ms
-            emit_cleanup_finished(pc.is_stream, pc.gen, text, now_ns, mut events)
+            emit_local_finish(mut app, pc.is_stream, pc.gen, text, now_ns, mut events)
         }
     }
 }
@@ -603,6 +604,7 @@ priv fn step_live_commands(mut app: LiveRuntime, event: Event, now_ns: u64, mut 
                 app.settings.stop_phrase_armed_gen = .None
                 app.settings.stop_phrase_armed_text = ""
                 app.remote.start_take()
+                app.remote.asr_rules = asr_rules(app)
                 audio_begin_capture(mut app.audio, pre_roll_ms)
                 // Speech may already be in the ring. Align subsequent frames to
                 // the actual head length, even when the mic has only just opened.
@@ -636,7 +638,7 @@ priv fn step_live_commands(mut app: LiveRuntime, event: Event, now_ns: u64, mut 
             Command.BeginStream { gen } => {
                 if remote_begin_stream(mut app, gen) { continue }
                 if stream_asr != 0 {
-                    let vocabulary = asr_vocabulary(app.machine.replacements.view_of(), app.settings.screen_vocab_enabled)
+                    let vocabulary = asr_vocabulary(app.remote.asr_rules.view_of(), app.settings.screen_vocab_enabled)
                     let _ = host_asr_set_vocabulary(stream_asr, vocabulary)
                     if !host_asr_submit_stream_begin(stream_asr, gen) {
                         followups.push(Event.StreamFinished { gen, text: "", ok: false, t_ns: now_ns })
@@ -681,7 +683,7 @@ priv fn step_live_commands(mut app: LiveRuntime, event: Event, now_ns: u64, mut 
             Command.RunOffline { gen } => {
                 app.hud.finish_ns = host_now_ns()
                 if remote_take_offline(mut app, gen) { continue }
-                sync_asr_vocabulary(asr, app.machine.replacements.view_of(), app.settings.screen_vocab_enabled)
+                sync_asr_vocabulary(asr, app.remote.asr_rules.view_of(), app.settings.screen_vocab_enabled)
                 live_run_offline(mut app, gen, now_ns, mut followups)
             }
             Command.Paste { text: out_text, app_bundle, remember_last, .. } => {

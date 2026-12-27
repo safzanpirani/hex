@@ -373,7 +373,7 @@ priv fn eval_live_ctl_outcome(
     }
     if reload_rules {
         app.machine.set_replacements(history_load_replacements(mut db))
-        sync_asr_vocabulary(asr, app.machine.replacements.view_of(), false)
+        sync_asr_vocabulary(asr, asr_rules(app).view_of(), false)
     }
     let is_err = if reply_raw_ok { reply_explicit_err } else { ctl_reply_looks_err(resp) }
     .Some((is_err, resp))

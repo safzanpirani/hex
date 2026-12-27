@@ -61,6 +61,10 @@ pub struct LiveRemote {
     upload: Option<RemoteUpload> = Option<RemoteUpload>.None
     /// The take whose cleanup goes on without the server.
     local_gen: u64 = 0
+    /// This take gets `cleanup_look` when its text is finished here.
+    casual_look: bool = false
+    /// The spelling rules and hints the recognizer knows during this take.
+    asr_rules: Vec<Replacement> = []
     /// The cleanup server that does not go on from a begun answer.
     refused_url: str = ""
 }
@@ -125,6 +129,7 @@ pub fn LiveRemote.start_take(mut r: LiveRemote) {
     r.stable = ""
     r.wrote = false
     r.local_gen = 0
+    r.casual_look = false
 }
 
 /// Notes that take `gen` streams to the server. Answers false when it does not.
@@ -143,6 +148,7 @@ priv fn remote_vocabulary(app: LiveRuntime) -> Vec<str> {
     for r in app.machine.replacements {
         if r.replace.len() > 0 && r.replace.len() <= 64 && !r.replace.contains("\n") { out.push(r.replace.clone()) }
     }
+    for t in app.remote.settings.hints() { if !out.contains(t) { out.push(t.clone()) } }
     out
 }
 

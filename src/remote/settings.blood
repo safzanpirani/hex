@@ -37,11 +37,12 @@ priv fn remote_key_specs() -> Vec<RemoteKeySpec> {
         RemoteKeySpec { key: "remote_cleanup_context", kind: .Text, default_val: "general", choices: "general|email" },
         RemoteKeySpec { key: "remote_cleanup_while_speaking", kind: .Switch, default_val: "1" },
         RemoteKeySpec { key: "remote_cleanup_seconds", kind: .Seconds, default_val: "30" },
+        RemoteKeySpec { key: "cleanup_look", kind: .Text, default_val: "app", choices: "app|casual" },
+        RemoteKeySpec { key: "vocabulary_hints", kind: .Text, default_val: "" },
     ]
 }
 
 priv fn remote_key_spec(key: str) -> Option<RemoteKeySpec> {
-    if !key.starts_with("remote_") { return .None }
     for spec in remote_key_specs() {
         if spec.key == key { return .Some(spec.clone()) }
     }
@@ -142,10 +143,31 @@ priv fn load_remote_settings(mut db: bsqlite.Database) -> RemoteSettings needs {
 /// never copied; a key file's path is.
 priv fn remote_import_hex3(src: str) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    match (try remote_walk_hex3(src, mut out)) {
-        .Ok(_) => out
-        .Err(_) => []
+    if (try remote_walk_hex3(src, mut out)) is .Err { return [] }
+    if (try remote_plain_terms(src)) is .Ok(terms) { remote_import_one(mut out, "vocabulary_hints", terms) }
+    out
+}
+
+/// Hex 3 terms that need no rewriting ("worktree") make no spelling rule here, so they come over as hints.
+priv fn remote_plain_terms(src: str) -> str fails { std.json.Bad } {
+    let raw: [u8] = src
+    let doc = std.json.Cursor.new(raw)
+    let list = doc.get_field("vocabulary")? ?? return ""
+    if !(list.kind()? is .Array) { return "" }
+    let out = ""
+    loop {
+        let e = list.next_elem()? ?? break
+        let term = match e.kind()? {
+            .Str => e.as_str()?
+            .Object => e.opt_str("term")? ?? ""
+            _ => ""
+        }
+        let t = term.trim()
+        if t.len() == 0 || t.contains(",") || std.text.lower(t) != t { continue }
+        if out.len() > 0 { out.push(", ") }
+        out.push(t)
     }
+    out
 }
 
 priv fn remote_walk_hex3(src: str, mut out: Vec<(str, str)>) fails { std.json.Bad } {
